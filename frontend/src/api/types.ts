@@ -101,6 +101,7 @@ export interface ThreatItemResponse {
 
 export interface QuarantineReviewRequest {
   action: 'approve' | 'reject';
+  /** Required for 'approve' (>= 10 non-blank characters); optional for 'reject'. */
   reviewer_notes?: string;
 }
 

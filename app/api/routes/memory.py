@@ -545,15 +545,17 @@ def list_threats(
     response_model=QuarantineReviewResponse,
     summary="Review Quarantined Memory",
     description=(
-        "Admin only. 'approve' re-scans the content through the current security "
-        "pipeline and releases it to trusted memory unless the re-scan BLOCKs "
-        "(409); 'reject' logs a permanent rejection in security audit events."
+        "Admin only. 'approve' requires reviewer_notes (>= 10 non-blank characters), "
+        "re-scans the content through the current security pipeline and releases it "
+        "to trusted memory unless the re-scan BLOCKs (409, never overridable); "
+        "'reject' logs a permanent rejection in security audit events."
     ),
     status_code=status.HTTP_200_OK,
     responses={
         401: {"description": "Not authenticated or invalid/expired token."},
         403: {"description": "Authenticated but not an admin."},
         404: {"description": "Quarantined memory not found."},
+        422: {"description": "Validation error, e.g. approval without a sufficient reviewer reason."},
         409: {"description": "Approval refused: re-scan produced a BLOCK decision."},
     },
 )

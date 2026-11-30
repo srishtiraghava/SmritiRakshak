@@ -12,6 +12,7 @@ import { api } from '../api/client';
 import { MemoryItemResponse } from '../api/types';
 import { RiskScoreGauge } from '../components/RiskScoreGauge';
 import { PageHeader } from '../components/PageHeader';
+import { MIN_APPROVAL_REASON_LENGTH, approvalReasonProblem, normalizeReviewerNotes } from '../lib/reviewReason';
 
 interface QuarantinePageProps {
   onSelectMemory: (memory: MemoryItemResponse) => void;
@@ -34,6 +35,8 @@ export const QuarantinePage: React.FC<QuarantinePageProps> = ({
   const [reviewAction, setReviewAction] = useState<'approve' | 'reject' | null>(null);
   const [reviewerNotes, setReviewerNotes] = useState<string>('');
   const [actionLoading, setActionLoading] = useState<boolean>(false);
+  // Mirrors the backend rule (UI hint only; the server enforces it).
+  const approvalReasonError = reviewAction === 'approve' ? approvalReasonProblem(reviewerNotes) : null;
   const [actionMessage, setActionMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const reviewDialogRef = useRef<HTMLDivElement>(null);
   const reviewTriggerRef = useRef<HTMLElement | null>(null);
@@ -91,7 +94,7 @@ export const QuarantinePage: React.FC<QuarantinePageProps> = ({
     try {
       const res = await api.reviewQuarantine(selectedItem.id, {
         action: reviewAction,
-        reviewer_notes: reviewerNotes.trim() || undefined,
+        reviewer_notes: normalizeReviewerNotes(reviewerNotes) || undefined,
       });
 
       setActionMessage({ type: 'success', text: res.message });
@@ -296,21 +299,35 @@ export const QuarantinePage: React.FC<QuarantinePageProps> = ({
 
             <div className="review-notes">
               <label className="field-label" htmlFor="reviewer-notes">
-                Reviewer notes <span className="font-normal text-cyber-muted">(optional)</span>
+                {reviewAction === 'approve' ? (
+                  <>Reason for release <span className="font-normal text-cyber-muted">(required, at least {MIN_APPROVAL_REASON_LENGTH} characters)</span></>
+                ) : (
+                  <>Reviewer notes <span className="font-normal text-cyber-muted">(optional)</span></>
+                )}
               </label>
               <textarea
                 id="reviewer-notes"
                 rows={3}
                 placeholder={
                   reviewAction === 'approve'
-                    ? 'Add context for releasing this memory…'
+                    ? 'Explain why this memory is safe to release into trusted memory…'
                     : 'Add context for rejecting this memory…'
                 }
                 value={reviewerNotes}
                 onChange={(e) => setReviewerNotes(e.target.value)}
                 className="field-textarea"
+                maxLength={1000}
+                required={reviewAction === 'approve'}
+                aria-required={reviewAction === 'approve'}
+                aria-describedby={reviewAction === 'approve' ? 'reviewer-notes-hint' : undefined}
                 autoFocus
               />
+              {reviewAction === 'approve' && (
+                <p id="reviewer-notes-hint" className="inline-message">
+                  {reviewerNotes.trim() && approvalReasonError ? `${approvalReasonError} ` : ''}
+                  The memory is re-scanned before release. Releases blocked by the re-scan are refused even for administrators.
+                </p>
+              )}
             </div>
 
             </div>
@@ -330,7 +347,7 @@ export const QuarantinePage: React.FC<QuarantinePageProps> = ({
               <button
                 type="button"
                 onClick={handleExecuteReview}
-                disabled={actionLoading}
+                disabled={actionLoading || approvalReasonError !== null}
                 className={reviewAction === 'approve' ? 'btn-primary' : 'btn-danger'}
               >
                 {actionLoading && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}

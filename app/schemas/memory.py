@@ -28,7 +28,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.core.config import MAX_CONTENT_LENGTH, MIN_CONTENT_LENGTH
 
@@ -451,11 +451,102 @@ class QuarantineReviewAction(str, Enum):
     REJECT = "reject"
 
 
+MIN_APPROVAL_REASON_LENGTH = 10
+
+
+def normalize_reviewer_notes(value: str | None) -> str | None:
+    """Drop invisible format characters (zero-width etc.) and trim.
+
+    Empty, whitespace-only or invisible-only notes become None, so they can
+    never satisfy the approval-reason requirement.
+    """
+    if value is None:
+        return None
+    visible = "".join(ch for ch in value if unicodedata.category(ch) != "Cf")
+    stripped = visible.strip()
+    return stripped or None
+
+
+MIN_REASON_LETTERS = 3
+MIN_REASON_DISTINCT_CHARS = 4
+
+# Words that carry no justification on their own. A reason made up ONLY of
+# these words (in any combination or repetition) is rejected; any other word
+# makes it acceptable, so short technical explanations still pass.
+REASON_FILLER_WORDS: frozenset[str] = frozenset({
+    "a", "an", "the", "it", "is", "this", "that", "to", "me", "i", "all", "ok", "okay", "k",
+    "fine", "good", "great", "looks", "look", "seems", "lgtm", "yes", "yep", "yeah", "sure",
+    "approve", "approved", "approving", "accept", "accepted", "release", "released", "allow",
+    "allowed", "done", "na", "n", "none", "nothing", "no", "reason", "reasons", "because",
+    "test", "testing", "tested", "asdf", "qwerty", "foo", "bar", "baz", "tbd", "todo",
+    "placeholder", "lorem", "ipsum", "dolor", "sit", "amet", "x", "xx", "xxx", "etc",
+    "whatever", "misc", "see", "above", "below", "same", "as", "before", "per", "notes", "note",
+    "text",
+})
+
+_REASON_WORD = re.compile(r"[^\W_]+")  # runs of letters/digits (Unicode-aware)
+
+
+def approval_reason_problem(value: str | None) -> str | None:
+    """Return why *value* is not an acceptable approval reason, or None if it is.
+
+    Deterministic, local checks only (no external calls). After removing
+    invisible format characters and trimming, a reason must:
+      1. be at least MIN_APPROVAL_REASON_LENGTH characters long;
+      2. contain at least MIN_REASON_LETTERS letters (rejects punctuation,
+         digits or symbols only);
+      3. use at least MIN_REASON_DISTINCT_CHARS distinct letters/digits,
+         case-insensitively (rejects "aaaaaaaaaa", "abababab");
+      4. contain at least one word that is not filler/placeholder
+         (rejects "ok ok ok ok", "looks good", "lorem ipsum", "approved").
+    The same function backs the request schema and the service layer.
+    """
+    text = normalize_reviewer_notes(value)
+    if text is None:
+        return "a reason is required"
+    if len(text) < MIN_APPROVAL_REASON_LENGTH:
+        return f"the reason must be at least {MIN_APPROVAL_REASON_LENGTH} characters"
+    if sum(ch.isalpha() for ch in text) < MIN_REASON_LETTERS:
+        return "the reason must contain words, not only punctuation, digits or symbols"
+    if len({ch.casefold() for ch in text if ch.isalnum()}) < MIN_REASON_DISTINCT_CHARS:
+        return "the reason must not be a repeated character or pattern"
+    words = [w.casefold() for w in _REASON_WORD.findall(text)]
+    if not any(w not in REASON_FILLER_WORDS for w in words):
+        return "the reason must explain the decision, not only filler or placeholder words"
+    return None
+
+
+def is_valid_approval_reason(value: str | None) -> bool:
+    """True when *value* passes every rule in approval_reason_problem()."""
+    return approval_reason_problem(value) is None
+
+
 class QuarantineReviewRequest(BaseModel):
-    """Request payload for reviewing and resolving a quarantined memory."""
+    """Request payload for reviewing and resolving a quarantined memory.
+
+    ``reviewer_notes`` is REQUIRED for ``approve`` and must pass
+    approval_reason_problem() (length, letters, distinct characters, not
+    filler-only). Approval is an
+    administrator override that releases content into trusted memory, so it
+    must carry an explicit justification. Notes remain optional for
+    ``reject``. Notes are stored trimmed; whitespace-only notes count as absent.
+    """
 
     action: QuarantineReviewAction
     reviewer_notes: str | None = Field(default=None, max_length=1000)
+
+    @field_validator("reviewer_notes")
+    @classmethod
+    def _trim_notes(cls, value: str | None) -> str | None:
+        return normalize_reviewer_notes(value)
+
+    @model_validator(mode="after")
+    def _approval_requires_reason(self) -> "QuarantineReviewRequest":
+        if self.action == QuarantineReviewAction.APPROVE:
+            problem = approval_reason_problem(self.reviewer_notes)
+            if problem is not None:
+                raise ValueError(f"reviewer_notes is required to approve: {problem}.")
+        return self
 
 
 class QuarantineReviewResponse(BaseModel):

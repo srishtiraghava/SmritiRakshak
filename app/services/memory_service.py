@@ -50,6 +50,8 @@ from app.schemas.memory import (
     MemoryProcessingResponse,
     RiskLevel,
     Severity,
+    approval_reason_problem,
+    normalize_reviewer_notes,
 )
 from app.security.detector import scan_content
 from app.security.policy_engine import evaluate_risk_assessment
@@ -396,6 +398,15 @@ class MemoryService:
         caller fails closed without partial writes.
         """
         from app.db.repository import MemoryRepository
+
+        # Defence in depth: the request schema already enforces this, but the
+        # service must never promote content without an explicit justification,
+        # regardless of caller. Checked before any row lock is taken.
+        reviewer_notes = normalize_reviewer_notes(reviewer_notes)
+        if action == "approve":
+            problem = approval_reason_problem(reviewer_notes)
+            if problem is not None:
+                return ReviewOutcome(ReviewStatus.INVALID, f"Approval refused: {problem}.")
 
         try:
             item = MemoryRepository.get_quarantined_memory_for_update(db_session, memory_id)

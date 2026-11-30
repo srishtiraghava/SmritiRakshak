@@ -371,7 +371,7 @@ class TestQuarantineReviewAuthorization:
             "/api/quarantine/q-1/review",
             json={
                 "action": "approve",
-                "reviewer_notes": "fine",
+                "reviewer_notes": "Reviewed and confirmed harmless.",
                 "reviewed_by": "mallory",       # client-supplied identity must be ignored
                 "reviewer_role": "admin",
             },
@@ -392,7 +392,7 @@ class TestQuarantineReviewAuthorization:
             "review_quarantined_memory",
             lambda **k: ReviewOutcome(status_value, "msg"),
         )
-        res = client.post("/api/quarantine/q-1/review", json={"action": "approve"}, headers=admin_headers)
+        res = client.post("/api/quarantine/q-1/review", json={"action": "approve", "reviewer_notes": "Verified by admin as a false positive."}, headers=admin_headers)
         assert res.status_code == http_code
 
     def test_service_exception_returns_generic_500(self, client, admin_headers, monkeypatch):
@@ -400,7 +400,7 @@ class TestQuarantineReviewAuthorization:
             raise RuntimeError("db password=hunter2 leaked?")
 
         monkeypatch.setattr(memory_service_module.memory_service, "review_quarantined_memory", boom)
-        res = client.post("/api/quarantine/q-1/review", json={"action": "approve"}, headers=admin_headers)
+        res = client.post("/api/quarantine/q-1/review", json={"action": "approve", "reviewer_notes": "Verified by admin as a false positive."}, headers=admin_headers)
         assert res.status_code == 500
         assert "hunter2" not in res.text
 
@@ -440,7 +440,7 @@ class TestQuarantineRescanService:
             action=action,
             reviewer_username="admin_user",
             reviewer_role="admin",
-            reviewer_notes="checked",
+            reviewer_notes="Checked by admin: harmless content.",
         )
 
     def test_approve_refused_when_rescan_blocks(self, repo):
@@ -480,5 +480,6 @@ class TestQuarantineRescanService:
             MemoryService().review_quarantined_memory(
                 db_session=db, memory_id="q-1", action="approve",
                 reviewer_username="admin_user", reviewer_role="admin",
+                reviewer_notes="Checked by admin: harmless content.",
             )
         db.rollback.assert_called()
