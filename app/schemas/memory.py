@@ -22,6 +22,8 @@ Design rules
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
@@ -29,6 +31,41 @@ from typing import Any
 from pydantic import BaseModel, Field, field_validator
 
 from app.core.config import MAX_CONTENT_LENGTH, MIN_CONTENT_LENGTH
+
+# ───────────────────────────────────────────────────────────────────
+# Reserved metadata keys (provenance / review). Only the server may set them:
+# the review workflow stamps review keys, and ingestion stamps provenance from
+# the authenticated agent. Callers sending any of them receive HTTP 422.
+# ───────────────────────────────────────────────────────────────────
+
+RESERVED_METADATA_KEYS: frozenset[str] = frozenset({
+    "reviewed_by",
+    "reviewer_role",
+    "review_action",
+    "reviewed_at",
+    "reviewer_notes",
+    "original_quarantine_risk_score",
+    "rescan_decision",
+    "rescan_risk_score",
+    "ingested_by",
+    "ingested_key_id",
+    "ingested_at",
+})
+
+_SEPARATOR_RUN = re.compile(r"[\s\-]+")
+
+
+def normalize_metadata_key(key: str) -> str:
+    """Canonical form used to detect reserved keys.
+
+    Unicode NFKC → drop format characters (zero-width etc.) → casefold →
+    trim → collapse whitespace/hyphen runs to "_". So "Reviewed-By",
+    " reviewed by ", "ｒｅｖｉｅｗｅｄ_ｂｙ" and "reviewed​_by" all map to
+    "reviewed_by".
+    """
+    text = unicodedata.normalize("NFKC", key)
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    return _SEPARATOR_RUN.sub("_", text.casefold().strip())
 
 
 # ───────────────────────────────────────────────────────────────────
@@ -134,6 +171,21 @@ class MemoryInput(BaseModel):
             raise ValueError(
                 "Content must contain at least one non-whitespace character."
             )
+        return value
+
+    @field_validator("metadata")
+    @classmethod
+    def metadata_must_not_set_reserved_keys(
+        cls, value: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        """Reject server-owned provenance/review keys (top level, normalized)."""
+        if value:
+            for key in value:
+                if normalize_metadata_key(str(key)) in RESERVED_METADATA_KEYS:
+                    raise ValueError(
+                        "metadata contains a reserved key that only the server may set "
+                        f"(reserved: {', '.join(sorted(RESERVED_METADATA_KEYS))})."
+                    )
         return value
 
     model_config = {"str_strip_whitespace": False}
@@ -284,6 +336,27 @@ class MemoryProcessingResponse(BaseModel):
     timestamp: datetime = Field(
         default_factory=lambda: datetime.now(timezone.utc),
     )
+
+
+class AgentIngestionResponse(BaseModel):
+    """Response returned to agents by ``POST /api/memories``.
+
+    Minimal by default (``memory_id``, ``decision``, ``flagged``, ``timestamp``,
+    ``correlation_id``) so ingestion is not a detection oracle. Agents
+    configured with ``response_detail: "full"`` also receive ``reason``,
+    ``risk_score``, ``risk_level`` and ``findings``. Unset detail fields are
+    omitted from the JSON body (memory_id is always present, possibly null).
+    """
+
+    memory_id: str | None = Field(default=None, description="ID of stored memory (None if not stored).")
+    decision: Decision
+    flagged: bool = False
+    timestamp: datetime
+    correlation_id: str = Field(..., description="Opaque ID for support/log correlation.")
+    reason: str | None = Field(default=None, description="Full-detail agents only.")
+    risk_score: int | None = Field(default=None, ge=0, le=100, description="Full-detail agents only.")
+    risk_level: RiskLevel | None = Field(default=None, description="Full-detail agents only.")
+    findings: list[DetectorFinding] | None = Field(default=None, description="Full-detail agents only.")
 
 
 # ───────────────────────────────────────────────────────────────────

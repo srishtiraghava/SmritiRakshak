@@ -69,6 +69,41 @@ APP_DESCRIPTION: str = (
 )
 
 # ---------------------------------------------------------------------------
+# Authentication (see app/core/security.py)
+#
+# No defaults are provided for secrets or accounts. If these are unset or
+# invalid, all protected endpoints fail closed with HTTP 503.
+#   SMRITI_AUTH_SECRET  : HMAC signing secret, at least 32 characters.
+#   SMRITI_AUTH_USERS   : comma-separated "username:role:pbkdf2_hash" entries
+#                         (role = admin | analyst). Generate entries with
+#                         scripts/hash_password.py.
+#   SMRITI_AUTH_TOKEN_TTL_MINUTES : access-token lifetime (clamped 5..480).
+# ---------------------------------------------------------------------------
+
+AUTH_SECRET: str = _env_str("SMRITI_AUTH_SECRET", "")
+AUTH_USERS: str = _env_str("SMRITI_AUTH_USERS", "")
+AUTH_TOKEN_TTL_MINUTES: int = _env_int("SMRITI_AUTH_TOKEN_TTL_MINUTES", 30)
+
+# ---------------------------------------------------------------------------
+# Agent (machine) authentication for POST /api/memories (see app/core/agent_auth.py)
+#
+# No defaults. If unset or invalid, ingestion fails closed with HTTP 503.
+#   SMRITI_AGENT_KEY_SECRET : HMAC key (>= 32 chars), distinct from SMRITI_AUTH_SECRET.
+#   SMRITI_AGENTS_JSON      : JSON agent registry (key HMACs, scopes, limits).
+#                             Generate key entries with scripts/create_agent_key.py.
+# ---------------------------------------------------------------------------
+
+AGENT_KEY_SECRET: str = _env_str("SMRITI_AGENT_KEY_SECRET", "")
+AGENTS_JSON: str = _env_str("SMRITI_AGENTS_JSON", "")
+
+# ---------------------------------------------------------------------------
+# Logging (see app/core/logging_config.py). Level for the "app" logger;
+# default INFO so security audit events are emitted.
+# ---------------------------------------------------------------------------
+
+LOG_LEVEL: str = _env_str("SMRITI_LOG_LEVEL", "INFO")
+
+# ---------------------------------------------------------------------------
 # Memory content limits
 # ---------------------------------------------------------------------------
 

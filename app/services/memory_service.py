@@ -38,6 +38,7 @@ import logging
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from enum import Enum
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -55,6 +56,25 @@ from app.security.policy_engine import evaluate_risk_assessment
 from app.security.risk_scorer import calculate_risk
 
 logger = logging.getLogger(__name__)
+
+
+class ReviewStatus(str, Enum):
+    """Outcome category of a quarantine review request."""
+
+    RESOLVED = "resolved"
+    NOT_FOUND = "not_found"
+    REFUSED = "refused"      # approval refused because the re-scan BLOCKed
+    INVALID = "invalid"
+
+
+@dataclass(frozen=True)
+class ReviewOutcome:
+    """Result of MemoryService.review_quarantined_memory."""
+
+    status: ReviewStatus
+    message: str
+    rescan_decision: Decision | None = None
+    rescan_risk_score: int | None = None
 
 
 @dataclass
@@ -105,6 +125,7 @@ class MemoryService:
         self,
         memory_entry: MemoryInput | dict[str, Any],
         db_session: Session | None = None,
+        provenance: dict[str, Any] | None = None,
     ) -> MemoryProcessingResponse:
         """Execute the full 5-step security pipeline on an incoming memory entry.
 
@@ -115,6 +136,11 @@ class MemoryService:
         db_session : Session | None
             Optional SQLAlchemy session. When provided, the memory is
             persisted to PostgreSQL; otherwise, stored in-memory.
+        provenance : dict | None
+            Server-derived provenance (e.g. ``ingested_by`` from the
+            authenticated agent). Merged into the stored metadata *after*
+            validation, so callers can never supply these keys themselves
+            (MemoryInput rejects reserved keys). Never taken from the request.
 
         Returns
         -------
@@ -134,6 +160,12 @@ class MemoryService:
         except Exception as validation_err:
             # Let validation errors raise or fail closed
             raise validation_err
+
+        if provenance:
+            # model_copy skips re-validation on purpose: the reserved keys being
+            # added here are server-owned and must not trip the caller-facing check.
+            merged_metadata = {**(validated_input.metadata or {}), **provenance}
+            validated_input = validated_input.model_copy(update={"metadata": merged_metadata})
 
         # Steps 2-5: Detection, Scoring, Policy, Storage (with fail-closed protection)
         try:
@@ -330,6 +362,108 @@ class MemoryService:
                 decision.value,
                 exc_info=True,
             )
+            raise
+
+    # ─────────────────────────────────────────────────────────────────
+    # Quarantine Review (PostgreSQL)
+    # ─────────────────────────────────────────────────────────────────
+
+    def review_quarantined_memory(
+        self,
+        db_session: Session,
+        memory_id: str,
+        action: str,
+        reviewer_username: str,
+        reviewer_role: str,
+        reviewer_notes: str | None = None,
+    ) -> "ReviewOutcome":
+        """Resolve a quarantined memory on behalf of an authenticated reviewer.
+
+        Approve
+            The stored content is re-scanned through the *current* pipeline
+            (scan_content → calculate_risk → evaluate_risk_assessment). The
+            previous quarantine decision is never trusted on its own:
+            • re-scan BLOCK (critical finding or score ≥ block threshold)
+              → approval is refused; the item stays in quarantine.
+            • otherwise the reviewer's explicit decision releases it to trusted
+              memory, recording the fresh score/findings and reviewer identity.
+        Reject
+            The item is removed from quarantine and a QUARANTINE_REJECTED audit
+            event is recorded with the content's SHA-256.
+
+        Reviewer identity always comes from the authenticated principal, never
+        from the request body. Any exception propagates after rollback so the
+        caller fails closed without partial writes.
+        """
+        from app.db.repository import MemoryRepository
+
+        try:
+            item = MemoryRepository.get_quarantined_memory_for_update(db_session, memory_id)
+            if item is None:
+                db_session.rollback()
+                return ReviewOutcome(ReviewStatus.NOT_FOUND, f"Quarantined memory '{memory_id}' not found.")
+
+            if action == "approve":
+                findings = scan_content(item.content)
+                assessment = calculate_risk(findings)
+                rescan = evaluate_risk_assessment(assessment)
+
+                if rescan.decision == Decision.BLOCK:
+                    db_session.rollback()  # release the row lock, change nothing
+                    logger.warning(
+                        "Approval of %s by %s refused: re-scan decision BLOCK (score=%s).",
+                        memory_id, reviewer_username, assessment.risk_score,
+                    )
+                    return ReviewOutcome(
+                        ReviewStatus.REFUSED,
+                        f"Approval refused: re-scan of memory '{memory_id}' produced a BLOCK decision "
+                        f"(risk score {assessment.risk_score}). It remains in quarantine.",
+                        rescan_decision=rescan.decision,
+                        rescan_risk_score=assessment.risk_score,
+                    )
+
+                MemoryRepository.approve_quarantined_memory(
+                    session=db_session,
+                    item=item,
+                    reviewer_username=reviewer_username,
+                    reviewer_role=reviewer_role,
+                    rescan_risk_score=assessment.risk_score,
+                    rescan_risk_level=assessment.risk_level.value,
+                    rescan_decision=rescan.decision.value,
+                    rescan_findings=assessment.contributing_findings,
+                    reviewer_notes=reviewer_notes,
+                )
+                logger.info(
+                    "Memory %s approved from quarantine by %s (re-scan decision=%s, score=%s).",
+                    memory_id, reviewer_username, rescan.decision.value, assessment.risk_score,
+                )
+                return ReviewOutcome(
+                    ReviewStatus.RESOLVED,
+                    f"Memory '{memory_id}' re-scanned (decision: {rescan.decision.value}, "
+                    f"risk score {assessment.risk_score}) and released to trusted memory repository.",
+                    rescan_decision=rescan.decision,
+                    rescan_risk_score=assessment.risk_score,
+                )
+
+            if action == "reject":
+                MemoryRepository.reject_quarantined_memory(
+                    session=db_session,
+                    item=item,
+                    reviewer_username=reviewer_username,
+                    reviewer_notes=reviewer_notes,
+                )
+                logger.info("Memory %s rejected from quarantine by %s.", memory_id, reviewer_username)
+                return ReviewOutcome(
+                    ReviewStatus.RESOLVED,
+                    f"Memory '{memory_id}' permanently rejected and logged to audit trail.",
+                )
+
+            db_session.rollback()
+            return ReviewOutcome(ReviewStatus.INVALID, f"Unknown action: '{action}'")
+
+        except Exception:
+            db_session.rollback()
+            logger.error("Quarantine review failed for memory %s.", memory_id, exc_info=True)
             raise
 
     # ─────────────────────────────────────────────────────────────────

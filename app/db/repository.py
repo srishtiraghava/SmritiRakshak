@@ -9,6 +9,7 @@ and repository queries across the segregated memory tables.
 from __future__ import annotations
 
 import hashlib
+from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import func, select
@@ -251,71 +252,98 @@ class MemoryRepository:
         return session.scalar(stmt)
 
     @staticmethod
-    def review_quarantined_memory(
-        session: Session,
-        memory_id: str,
-        action: str,
-        reviewer_notes: str | None = None,
-    ) -> tuple[bool, str]:
-        """Execute a secure, transactional quarantine resolution workflow.
+    def get_quarantined_memory_for_update(
+        session: Session, memory_id: str
+    ) -> QuarantinedMemory | None:
+        """Fetch a quarantined memory with a row lock (SELECT … FOR UPDATE).
 
-        - 'approve': Moves the item from quarantined_memories to trusted_memories
-                     with review annotations, preserving audit history.
-        - 'reject': Permanently deletes from quarantine and registers a permanent
-                    BLOCK entry in security_audit_events with content SHA-256.
+        Serialises concurrent review actions on the same item so it cannot be
+        approved and rejected (or approved twice) at the same time.
         """
-        item = session.scalar(
-            select(QuarantinedMemory).where(QuarantinedMemory.id == memory_id)
+        stmt = (
+            select(QuarantinedMemory)
+            .where(QuarantinedMemory.id == memory_id)
+            .with_for_update()
         )
-        if not item:
-            return False, f"Quarantined memory '{memory_id}' not found."
+        return session.scalar(stmt)
 
-        if action == "approve":
-            meta = dict(item.metadata_json or {})
-            meta["reviewed_by"] = "security_officer"
-            meta["review_action"] = "approved_from_quarantine"
-            if reviewer_notes:
-                meta["reviewer_notes"] = reviewer_notes
+    @staticmethod
+    def approve_quarantined_memory(
+        session: Session,
+        item: QuarantinedMemory,
+        reviewer_username: str,
+        reviewer_role: str,
+        rescan_risk_score: int,
+        rescan_risk_level: str,
+        rescan_decision: str,
+        rescan_findings: list[DetectorFinding],
+        reviewer_notes: str | None = None,
+    ) -> None:
+        """Move a quarantined item to trusted_memories and commit.
 
-            trusted_record = TrustedMemory(
-                id=item.id,
-                content=item.content,
-                source=item.source,
-                user_id=item.user_id,
-                session_id=item.session_id,
-                decision="allow",
-                risk_score=item.risk_score,
-                risk_level=item.risk_level,
-                metadata_json=meta,
-                findings_json=item.findings_json,
-            )
-            session.add(trusted_record)
-            session.delete(item)
-            session.commit()
-            return True, f"Memory '{memory_id}' released to trusted memory repository."
+        The caller (MemoryService.review_quarantined_memory) is responsible for
+        re-scanning the content and refusing approval when the re-scan BLOCKs.
+        The stored risk score and findings come from the fresh re-scan, and
+        reviewer identity comes from the authenticated principal. Review keys
+        overwrite any caller-supplied metadata keys with the same names.
+        """
+        meta = dict(item.metadata_json or {})
+        meta["reviewed_by"] = reviewer_username
+        meta["reviewer_role"] = reviewer_role
+        meta["review_action"] = "approved_from_quarantine"
+        meta["reviewed_at"] = datetime.now(timezone.utc).isoformat()
+        meta["original_quarantine_risk_score"] = item.risk_score
+        meta["rescan_decision"] = rescan_decision
+        meta["rescan_risk_score"] = rescan_risk_score
+        meta.pop("reviewer_notes", None)
+        if reviewer_notes:
+            meta["reviewer_notes"] = reviewer_notes
 
-        elif action == "reject":
-            reason = f"Quarantined memory permanently rejected by reviewer: {reviewer_notes or 'No notes provided'}"
-            audit_record = SecurityAuditEvent(
-                id=item.id,
-                event_type="QUARANTINE_REJECTED",
-                decision="block",
-                reason=reason,
-                risk_score=item.risk_score,
-                risk_level=item.risk_level,
-                user_id=item.user_id,
-                session_id=item.session_id,
-                source=item.source,
-                findings_json=item.findings_json,
-                sanitized_evidence=item.quarantine_reason,
-                content_sha256=_hash_content(item.content),
-            )
-            session.add(audit_record)
-            session.delete(item)
-            session.commit()
-            return True, f"Memory '{memory_id}' permanently rejected and logged to audit trail."
+        trusted_record = TrustedMemory(
+            id=item.id,
+            content=item.content,
+            source=item.source,
+            user_id=item.user_id,
+            session_id=item.session_id,
+            decision="allow",
+            risk_score=rescan_risk_score,
+            risk_level=rescan_risk_level,
+            metadata_json=meta,
+            findings_json=[f.model_dump(mode="json") for f in rescan_findings],
+        )
+        session.add(trusted_record)
+        session.delete(item)
+        session.commit()
 
-        return False, f"Unknown action: '{action}'"
+    @staticmethod
+    def reject_quarantined_memory(
+        session: Session,
+        item: QuarantinedMemory,
+        reviewer_username: str,
+        reviewer_notes: str | None = None,
+    ) -> None:
+        """Delete a quarantined item, record a QUARANTINE_REJECTED audit event, and commit."""
+        reason = (
+            f"Quarantined memory permanently rejected by reviewer "
+            f"'{reviewer_username}': {reviewer_notes or 'No notes provided'}"
+        )
+        audit_record = SecurityAuditEvent(
+            id=item.id,
+            event_type="QUARANTINE_REJECTED",
+            decision="block",
+            reason=reason,
+            risk_score=item.risk_score,
+            risk_level=item.risk_level,
+            user_id=item.user_id,
+            session_id=item.session_id,
+            source=item.source,
+            findings_json=item.findings_json,
+            sanitized_evidence=item.quarantine_reason,
+            content_sha256=_hash_content(item.content),
+        )
+        session.add(audit_record)
+        session.delete(item)
+        session.commit()
 
     @staticmethod
     def get_dashboard_stats(session: Session) -> dict[str, Any]:

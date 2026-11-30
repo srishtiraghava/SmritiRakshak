@@ -40,11 +40,16 @@ def db_session() -> Mock:
 
 
 @pytest.fixture
-def client(db_session: Mock) -> TestClient:
-    """Create a test client with the database dependency overridden."""
+def client(db_session: Mock, agent_headers: dict[str, str]) -> TestClient:
+    """Test client with the DB overridden, authenticated as the full-detail test agent.
+
+    The full-detail agent keeps these tests asserting on findings/risk fields;
+    minimal responses, auth failures and scope rules live in tests/test_agent_auth.py.
+    """
     memory_service.clear()
     app.dependency_overrides[get_db] = lambda: db_session
     with TestClient(app) as test_client:
+        test_client.headers.update(agent_headers)
         yield test_client
     app.dependency_overrides.pop(get_db, None)
     memory_service.clear()
