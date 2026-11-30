@@ -137,3 +137,25 @@ export interface HealthResponse {
   version: string;
   database: string;
 }
+
+// ── Authentication ──────────────────────────────────────────────
+export type Role = 'admin' | 'analyst';
+
+export interface LoginRequest {
+  username: string;
+  password: string;
+}
+
+export interface TokenResponse {
+  access_token: string;
+  token_type: 'bearer';
+  expires_at: number; // Unix seconds
+  username: string;
+  role: Role;
+}
+
+export interface AuthSession {
+  username: string;
+  role: Role;
+  expiresAt: number; // Unix seconds
+}

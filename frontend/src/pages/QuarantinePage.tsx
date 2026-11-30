@@ -16,11 +16,14 @@ import { PageHeader } from '../components/PageHeader';
 interface QuarantinePageProps {
   onSelectMemory: (memory: MemoryItemResponse) => void;
   onRefreshStats: () => void;
+  /** UI hint only; the server enforces the admin role on review. */
+  canReview: boolean;
 }
 
 export const QuarantinePage: React.FC<QuarantinePageProps> = ({
   onSelectMemory,
   onRefreshStats,
+  canReview,
 }) => {
   const [quarantined, setQuarantined] = useState<MemoryItemResponse[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
@@ -152,7 +155,8 @@ export const QuarantinePage: React.FC<QuarantinePageProps> = ({
         <div>
           <h2>Isolated from trusted memory</h2>
           <p>
-            Quarantined entries remain separate from trusted memory until reviewed. Releasing an item moves it to trusted memory; rejecting it purges the payload and records an audit event.
+            Quarantined entries remain separate from trusted memory until reviewed. Releasing an item re-scans it with the current detectors and moves it to trusted memory unless the re-scan blocks it; rejecting it purges the payload and records an audit event.
+            {!canReview && ' Only administrators can release or reject entries.'}
           </p>
         </div>
       </div>
@@ -222,6 +226,7 @@ export const QuarantinePage: React.FC<QuarantinePageProps> = ({
                       >
                         <Eye className="w-4 h-4" />
                       </button>
+                      {canReview && (<>
                       <button
                         type="button"
                         onClick={() => {
@@ -244,6 +249,7 @@ export const QuarantinePage: React.FC<QuarantinePageProps> = ({
                       >
                         Reject
                       </button>
+                      </>)}
                     </td>
                   </tr>
                 ))
