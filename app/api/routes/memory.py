@@ -61,7 +61,7 @@ from app.schemas.memory import (
 from app.security.detector import scan_content
 from app.security.policy_engine import evaluate_risk_assessment
 from app.security.risk_scorer import calculate_risk
-from app.services.memory_service import ReviewStatus, memory_service
+from app.services.memory_service import AuditAttribution, ReviewStatus, memory_service
 
 logger = logging.getLogger(__name__)
 
@@ -170,7 +170,17 @@ def inspect_and_store_memory(
         "ingested_at": datetime.now(timezone.utc).isoformat(),
     }
     try:
-        result = memory_service.process_memory(memory_input, db_session=db, provenance=provenance)
+        result = memory_service.process_memory(
+            memory_input,
+            db_session=db,
+            provenance=provenance,
+            # BLOCK audit attribution: authenticated principal only, never request metadata.
+            audit_context=AuditAttribution(
+                agent_id=agent.agent_id,
+                agent_key_id=agent.key_id,
+                correlation_id=correlation_id,
+            ),
+        )
     except Exception:
         # Fail closed on unexpected top-level exception: suppress internal details/stack trace
         logger.error("Ingestion failed (agent=%s, correlation_id=%s).", agent.agent_id, correlation_id)

@@ -21,6 +21,7 @@ Covers:
 
 from __future__ import annotations
 
+import logging
 from unittest.mock import Mock, patch
 
 import pytest
@@ -153,6 +154,11 @@ class TestMemoryAnalysisAPI:
         assert len(memory_service.get_trusted_memories("attacker_01")) == 0
         assert isinstance(db_session.add.call_args.args[0], SecurityAuditEvent)
 
+        # Stage D3: attribution from the authenticated agent principal.
+        audit = db_session.add.call_args.args[0]
+        assert (audit.agent_id, audit.agent_key_id) == ("test-agent", "testkey01")
+        assert audit.correlation_id == data["correlation_id"]
+
     def test_credential_detected_and_redacted(self, client: TestClient, db_session: Mock):
         raw_secret = "sk-1234567890abcdefghijklmn"
         payload = {
@@ -270,15 +276,31 @@ class TestValidationAndErrorHandling:
     def test_database_write_failure_rolls_back_and_fails_closed(
         self, client: TestClient, db_session: Mock
     ):
-        db_session.commit.side_effect = RuntimeError("simulated database failure")
-        response = client.post(
-            "/api/memories",
-            json={
-                "content": "The user prefers concise explanations.",
-                "source": "conversation",
-                "user_id": "user_db_failure",
-            },
+        db_session.commit.side_effect = RuntimeError(
+            "simulated database failure: params content='The user prefers concise explanations.'"
         )
+
+        class _Capture(logging.Handler):
+            def __init__(self):
+                super().__init__(level=logging.DEBUG)
+                self.records = []
+
+            def emit(self, record):
+                self.records.append(record)
+
+        capture = _Capture()
+        logging.getLogger("app").addHandler(capture)  # "app" does not propagate to caplog
+        try:
+            response = client.post(
+                "/api/memories",
+                json={
+                    "content": "The user prefers concise explanations.",
+                    "source": "conversation",
+                    "user_id": "user_db_failure",
+                },
+            )
+        finally:
+            logging.getLogger("app").removeHandler(capture)
 
         assert response.status_code == 200
         data = response.json()
@@ -287,3 +309,12 @@ class TestValidationAndErrorHandling:
         assert data["risk_score"] == 100
         assert db_session.rollback.called
         assert memory_service.get_trusted_memories() == []
+
+        # Stage D3: safe, correlated persistence-failure log (no traceback, no content).
+        errors = [r for r in capture.records if r.levelno == logging.ERROR]
+        assert len(errors) == 1
+        assert f"correlation_id={data['correlation_id']}" in errors[0].getMessage()
+        assert "error=RuntimeError" in errors[0].getMessage()
+        assert errors[0].exc_info is None
+        logged = "\n".join(r.getMessage() for r in capture.records)
+        assert "concise explanations" not in logged

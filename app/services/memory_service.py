@@ -60,6 +60,21 @@ from app.security.risk_scorer import calculate_risk
 logger = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True)
+class AuditAttribution:
+    """Server-derived attribution for an ingestion BLOCK audit event (Stage D3).
+
+    Built ONLY from the authenticated agent principal and the route's
+    correlation ID — never from request metadata. Contains public identifiers
+    only (agent id, public key id, correlation id): never a raw key, the HMAC
+    secret or a key digest.
+    """
+
+    agent_id: str
+    agent_key_id: str
+    correlation_id: str
+
+
 class ReviewStatus(str, Enum):
     """Outcome category of a quarantine review request."""
 
@@ -128,6 +143,7 @@ class MemoryService:
         memory_entry: MemoryInput | dict[str, Any],
         db_session: Session | None = None,
         provenance: dict[str, Any] | None = None,
+        audit_context: AuditAttribution | None = None,
     ) -> MemoryProcessingResponse:
         """Execute the full 5-step security pipeline on an incoming memory entry.
 
@@ -143,6 +159,10 @@ class MemoryService:
             authenticated agent). Merged into the stored metadata *after*
             validation, so callers can never supply these keys themselves
             (MemoryInput rejects reserved keys). Never taken from the request.
+        audit_context : AuditAttribution | None
+            Authenticated agent attribution persisted on MEMORY_BLOCKED audit
+            events (agent_id, agent_key_id, correlation_id). None for internal /
+            non-agent callers, which leaves those columns NULL.
 
         Returns
         -------
@@ -237,6 +257,7 @@ class MemoryService:
                     risk_level=risk_assessment.risk_level.value,
                     findings=findings,
                     reason=policy_decision.reason,
+                    audit_context=audit_context,
                 )
 
             return MemoryProcessingResponse(
@@ -286,10 +307,12 @@ class MemoryService:
         risk_level: str,
         findings: list[DetectorFinding],
         reason: str,
+        audit_context: AuditAttribution | None = None,
     ) -> None:
         """Write to PostgreSQL via MemoryRepository. Fail-closed on error.
 
         If the DB write fails, roll back and let the caller fail closed.
+        Only the BLOCK branch uses ``audit_context`` (written in the same INSERT).
         """
         # Import here to avoid circular imports and keep the in-memory
         # path free of database dependencies
@@ -351,18 +374,24 @@ class MemoryService:
                     source=validated_input.source.value,
                     findings=findings,
                     content=validated_input.content,
+                    agent_id=audit_context.agent_id if audit_context else None,
+                    agent_key_id=audit_context.agent_key_id if audit_context else None,
+                    correlation_id=audit_context.correlation_id if audit_context else None,
                 )
 
             db_session.commit()
 
-        except Exception:
+        except Exception as exc:
             db_session.rollback()
+            # No exc_info: database exceptions embed bound SQL parameters, which
+            # would include memory content and detector evidence.
             logger.error(
-                "Database persistence failed for memory %s (decision=%s). "
+                "Database persistence failed (memory=%s, decision=%s, correlation_id=%s, error=%s). "
                 "Request will fail closed.",
                 entry_id,
                 decision.value,
-                exc_info=True,
+                audit_context.correlation_id if audit_context else "-",
+                type(exc).__name__,
             )
             raise
 

@@ -136,11 +136,18 @@ class MemoryRepository:
         source: str,
         findings: list[DetectorFinding],
         content: str,
+        agent_id: str | None = None,
+        agent_key_id: str | None = None,
+        correlation_id: str | None = None,
     ) -> SecurityAuditEvent:
         """Record a security audit event for a BLOCKED memory entry.
 
         Security Note: The original malicious content is NOT stored as trusted
         memory. Its cryptographic SHA-256 hash is recorded instead.
+
+        Attribution (Stage D3): agent_id / agent_key_id / correlation_id come
+        only from the authenticated agent principal via the service; they are
+        NULL for internal / non-agent writes. Public identifiers only.
         """
         evidence_summary = "; ".join(f.evidence for f in findings if f.evidence)
         record = SecurityAuditEvent(
@@ -156,6 +163,9 @@ class MemoryRepository:
             findings_json=[f.model_dump() for f in findings],
             sanitized_evidence=evidence_summary if evidence_summary else None,
             content_sha256=_hash_content(content),
+            agent_id=agent_id,
+            agent_key_id=agent_key_id,
+            correlation_id=correlation_id,
         )
         session.add(record)
         return record
