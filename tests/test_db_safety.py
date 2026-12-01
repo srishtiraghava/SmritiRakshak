@@ -101,12 +101,58 @@ class TestDestructiveHelpers:
             db_safety.truncate_security_tables(session)
         executed = [str(c.args[0]) for c in session.execute.call_args_list]
         assert not any("DELETE" in sql for sql in executed)
+        assert not any("TRUNCATE" in sql for sql in executed)
+        assert executed == ["SELECT current_database()"]
         session.commit.assert_not_called()
+        session.rollback.assert_called_once()
+
+    @staticmethod
+    def _session(review_events_exists: bool):
+        """Stub session: correct identity; to_regclass reports table presence."""
+        session = MagicMock()
+
+        def execute(stmt):
+            sql = str(stmt)
+            result = MagicMock()
+            if "current_database" in sql:
+                result.scalar.return_value = "smritirakshak_test"
+            elif "to_regclass" in sql:
+                result.scalar.return_value = "review_events" if review_events_exists else None
+            return result
+
+        session.execute.side_effect = execute
+        return session
 
     def test_truncate_deletes_only_after_verification(self):
-        session = MagicMock()
-        session.execute.return_value.scalar.return_value = "smritirakshak_test"
+        session = self._session(review_events_exists=True)
         db_safety.truncate_security_tables(session)
         executed = [str(c.args[0]) for c in session.execute.call_args_list]
-        assert "current_database" in executed[0]
-        assert [s for s in executed[1:]] == [f"DELETE FROM {t}" for t in db_safety.DESTRUCTIVE_TABLES]
+        assert executed[0] == "SELECT current_database()"
+        assert executed[1:] == (
+            ["SELECT to_regclass('public.review_events')", "TRUNCATE TABLE review_events"]
+            + [f"DELETE FROM {t}" for t in db_safety.DESTRUCTIVE_TABLES]
+        )
+        session.commit.assert_called_once()
+
+    def test_review_events_is_truncated_never_deleted(self):
+        session = self._session(review_events_exists=True)
+        db_safety.truncate_security_tables(session)
+        executed = [str(c.args[0]) for c in session.execute.call_args_list]
+        assert "DELETE FROM review_events" not in executed
+        assert db_safety.TRUNCATE_TABLES == ("review_events",)
+        assert "review_events" not in db_safety.DESTRUCTIVE_TABLES
+
+    def test_missing_review_events_table_is_skipped(self):
+        # e.g. after a migration test downgraded below the D1 revision
+        session = self._session(review_events_exists=False)
+        db_safety.truncate_security_tables(session)
+        executed = [str(c.args[0]) for c in session.execute.call_args_list]
+        assert not any("TRUNCATE" in sql for sql in executed)
+        assert executed[-len(db_safety.DESTRUCTIVE_TABLES):] == [
+            f"DELETE FROM {t}" for t in db_safety.DESTRUCTIVE_TABLES
+        ]
+
+    def test_original_four_tables_still_use_delete(self):
+        assert db_safety.DESTRUCTIVE_TABLES == (
+            "trusted_memories", "pending_review_memories", "quarantined_memories", "security_audit_events",
+        )

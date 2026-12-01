@@ -18,7 +18,11 @@ Layers
    files or connection poolers routing elsewhere). Unsafe → the whole pytest
    session aborts (``pytest.exit``); unreachable → the test is skipped.
 3. ``truncate_security_tables(session)`` — re-verifies ``current_database()``
-   on the *same session* immediately before issuing any DELETE.
+   on the *same session* immediately before issuing any TRUNCATE or DELETE.
+   ``review_events`` is append-only (its triggers reject DELETE), so it is
+   emptied with TRUNCATE — only after that verification, and only if the
+   table exists at the current migration revision. The four original tables
+   are still cleared with DELETE.
 
 Messages never include passwords.
 """
@@ -41,6 +45,8 @@ DESTRUCTIVE_TABLES = (
     "quarantined_memories",
     "security_audit_events",
 )
+# Append-only tables (DELETE is rejected by triggers): emptied with TRUNCATE.
+TRUNCATE_TABLES = ("review_events",)
 
 
 class UnsafeTestDatabaseError(RuntimeError):
@@ -121,12 +127,21 @@ def make_disposable_engine(test_url: str | None = None) -> Engine:
 
 
 def truncate_security_tables(session: Session) -> None:
-    """Delete all rows from the memory/security tables after re-verifying the target."""
+    """Empty the memory/security tables after re-verifying the target database.
+
+    The identity check runs first, on the same session; if it fails, nothing
+    is truncated or deleted and the run aborts.
+    """
     try:
         verify_connected_database(session)
     except UnsafeTestDatabaseError as exc:
         session.rollback()
-        pytest.exit(f"Refusing to DELETE: {exc}", returncode=3)
+        pytest.exit(f"Refusing to TRUNCATE/DELETE: {exc}", returncode=3)
+    for table in TRUNCATE_TABLES:
+        # Only present at migration head; skip cleanly if a migration test has
+        # downgraded the schema. Table names are constants above.
+        if session.execute(text(f"SELECT to_regclass('public.{table}')")).scalar() is not None:
+            session.execute(text(f"TRUNCATE TABLE {table}"))
     for table in DESTRUCTIVE_TABLES:
         session.execute(text(f"DELETE FROM {table}"))  # table names are constants above
     session.commit()
