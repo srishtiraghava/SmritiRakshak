@@ -371,6 +371,8 @@ class DashboardStatsResponse(BaseModel):
     flagged_count: int = Field(..., ge=0)
     quarantined_count: int = Field(..., ge=0)
     blocked_count: int = Field(..., ge=0)
+    # Human review rejections (QUARANTINE_REJECTED); defaults to 0 for compatibility.
+    rejected_count: int = Field(default=0, ge=0)
     threat_category_distribution: dict[str, int] = Field(default_factory=dict)
     risk_score_distribution: dict[str, int] = Field(default_factory=dict)
     recent_events: list[dict[str, Any]] = Field(default_factory=list)

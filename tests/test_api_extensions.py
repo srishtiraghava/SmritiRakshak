@@ -30,6 +30,12 @@ from app.db.session import get_db
 from app.main import app
 from app.schemas.memory import DetectorFinding, Severity
 from tests.db_safety import make_disposable_engine, truncate_security_tables
+from app.db.models import ReviewEvent
+from sqlalchemy import select
+
+
+def _review_events(session: Session, memory_id: str) -> list[ReviewEvent]:
+    return list(session.scalars(select(ReviewEvent).where(ReviewEvent.memory_id == memory_id)))
 
 # Every test in this module requires a disposable local *_test database.
 pytestmark = pytest.mark.db
@@ -85,6 +91,7 @@ class TestDashboardStatsAPI:
         assert data["flagged_count"] == 0
         assert data["quarantined_count"] == 0
         assert data["blocked_count"] == 0
+        assert data["rejected_count"] == 0
         assert data["system_status"] == "operational"
         assert data["database_status"] == "connected"
 
@@ -170,6 +177,7 @@ class TestDashboardStatsAPI:
         assert data["flagged_count"] == 1
         assert data["quarantined_count"] == 1
         assert data["blocked_count"] == 1
+        assert data["rejected_count"] == 0
         assert data["threat_category_distribution"].get("sensitive_data") == 1
         assert data["threat_category_distribution"].get("prompt_injection") == 1
 
@@ -298,6 +306,17 @@ class TestQuarantineReviewWorkflowAPI:
         assert trusted.metadata_json["original_quarantine_risk_score"] == 55
         assert trusted.risk_score == 0
 
+        # Stage D2: exactly one durable released event, committed with the move.
+        events = _review_events(db_session, "review-q-1")
+        assert len(events) == 1
+        ev = events[0]
+        assert (ev.action, ev.outcome) == ("approve", "released")
+        assert (ev.actor_username, ev.actor_role) == ("admin_user", "admin")
+        assert ev.reason == "Verified harmless false positive."
+        assert (ev.original_risk_score, ev.original_risk_level) == (55, "high")
+        assert (ev.rescan_decision, ev.rescan_risk_score) == ("allow", 0)
+        assert len(ev.correlation_id) == 32 and ev.memory_user_id == "engineer"
+
     def test_approve_refused_when_rescan_blocks(self, client: TestClient, db_session: Session):
         MemoryRepository.save_quarantined_memory(
             session=db_session,
@@ -321,6 +340,12 @@ class TestQuarantineReviewWorkflowAPI:
         assert res.status_code == 409
         assert MemoryRepository.get_trusted_memory_by_id(db_session, "review-q-block") is None
         assert MemoryRepository.get_quarantined_memory_by_id(db_session, "review-q-block") is not None
+
+        # Stage D2: the refusal itself is durably recorded.
+        events = _review_events(db_session, "review-q-block")
+        assert [(e.action, e.outcome, e.rescan_decision) for e in events] == [("approve", "refused", "block")]
+        assert events[0].reason == "Admin insists this is harmless."
+        assert events[0].original_risk_score == 55
 
     @pytest.mark.parametrize(
         "content,expected",
@@ -434,6 +459,21 @@ class TestQuarantineReviewWorkflowAPI:
         assert audit.event_type == "QUARANTINE_REJECTED"
         assert audit.decision == "block"
 
+        # Stage D2: exactly one rejected review event, no re-scan fields.
+        events = _review_events(db_session, "review-q-2")
+        assert len(events) == 1
+        ev = events[0]
+        assert (ev.action, ev.outcome) == ("reject", "rejected")
+        assert ev.rescan_decision is None and ev.rescan_risk_score is None
+        assert ev.reason == "Confirmed malicious prompt attack."
+        assert (ev.original_risk_score, ev.original_risk_level) == (70, "high")
+
+        # Dashboard: a rejection is not an ingestion BLOCK.
+        stats = client.get("/api/dashboard/stats").json()
+        assert stats["blocked_count"] == 0
+        assert stats["rejected_count"] == 1
+        assert stats["total_processed"] == 1
+
 
 class TestAttackSimulatorAPI:
     """Verify the real-time simulator tests content without database writes."""
@@ -544,6 +584,7 @@ class TestBlockAuditPersistenceAndMetrics:
         # Verify dashboard stats reflect the blocked audit event
         stats = client.get("/api/dashboard/stats").json()
         assert stats["blocked_count"] == 1
+        assert stats["rejected_count"] == 0
         assert stats["total_processed"] == 1
         assert stats["trusted_count"] == 0
         assert stats["flagged_count"] == 0

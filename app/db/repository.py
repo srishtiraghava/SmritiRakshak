@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from app.db.models import (
     PendingReviewMemory,
     QuarantinedMemory,
+    ReviewEvent,
     SecurityAuditEvent,
     TrustedMemory,
 )
@@ -279,13 +280,16 @@ class MemoryRepository:
         rescan_findings: list[DetectorFinding],
         reviewer_notes: str | None = None,
     ) -> None:
-        """Move a quarantined item to trusted_memories and commit.
+        """Stage moving a quarantined item to trusted_memories (no commit).
 
         The caller (MemoryService.review_quarantined_memory) is responsible for
         re-scanning the content and refusing approval when the re-scan BLOCKs.
         The stored risk score and findings come from the fresh re-scan, and
         reviewer identity comes from the authenticated principal. Review keys
         overwrite any caller-supplied metadata keys with the same names.
+
+        Does NOT commit: the service commits this together with the review
+        event in a single transaction (Stage D2).
         """
         meta = dict(item.metadata_json or {})
         meta["reviewed_by"] = reviewer_username
@@ -313,7 +317,6 @@ class MemoryRepository:
         )
         session.add(trusted_record)
         session.delete(item)
-        session.commit()
 
     @staticmethod
     def reject_quarantined_memory(
@@ -322,7 +325,11 @@ class MemoryRepository:
         reviewer_username: str,
         reviewer_notes: str | None = None,
     ) -> None:
-        """Delete a quarantined item, record a QUARANTINE_REJECTED audit event, and commit."""
+        """Stage deleting a quarantined item and adding a QUARANTINE_REJECTED audit event.
+
+        Does NOT commit: the service commits this together with the review
+        event in a single transaction (Stage D2).
+        """
         reason = (
             f"Quarantined memory permanently rejected by reviewer "
             f"'{reviewer_username}': {reviewer_notes or 'No notes provided'}"
@@ -343,7 +350,46 @@ class MemoryRepository:
         )
         session.add(audit_record)
         session.delete(item)
-        session.commit()
+
+    @staticmethod
+    def add_review_event(
+        session: Session,
+        *,
+        memory_id: str,
+        memory_user_id: str,
+        action: str,
+        outcome: str,
+        actor_username: str,
+        actor_role: str,
+        reason: str | None,
+        original_risk_score: int,
+        original_risk_level: str,
+        rescan_decision: str | None,
+        rescan_risk_score: int | None,
+        correlation_id: str,
+    ) -> ReviewEvent:
+        """Stage one append-only review_events row (no commit).
+
+        ``id`` and ``created_at`` are set by the database (gen_random_uuid(),
+        and a trigger that forces now()). No content, findings or content hash
+        are stored. Database CHECK constraints validate the row on flush.
+        """
+        event = ReviewEvent(
+            memory_id=memory_id,
+            memory_user_id=memory_user_id,
+            action=action,
+            outcome=outcome,
+            actor_username=actor_username,
+            actor_role=actor_role,
+            reason=reason,
+            original_risk_score=original_risk_score,
+            original_risk_level=original_risk_level,
+            rescan_decision=rescan_decision,
+            rescan_risk_score=rescan_risk_score,
+            correlation_id=correlation_id,
+        )
+        session.add(event)
+        return event
 
     @staticmethod
     def get_dashboard_stats(session: Session) -> dict[str, Any]:
@@ -353,15 +399,26 @@ class MemoryRepository:
         - trusted_count: SELECT COUNT(*) FROM trusted_memories
         - flagged_count: SELECT COUNT(*) FROM pending_review_memories
         - quarantined_count: SELECT COUNT(*) FROM quarantined_memories
-        - blocked_count: SELECT COUNT(*) FROM security_audit_events
-        - total_processed: Sum of the 4 physical tiers (excludes Attack Simulator)
+        - blocked_count: COUNT(*) FROM security_audit_events WHERE event_type = 'MEMORY_BLOCKED'
+          (ingestion BLOCKs only)
+        - rejected_count: COUNT(*) FROM security_audit_events WHERE event_type = 'QUARANTINE_REJECTED'
+          (human review rejections)
+        - total_processed: trusted + flagged + quarantined + every security_audit_events row,
+          i.e. each processed memory counted once in its current tier (excludes Attack Simulator)
+        review_events is never read here, so review actions cannot inflate any count.
         """
         trusted_count = session.scalar(select(func.count(TrustedMemory.id))) or 0
         flagged_count = session.scalar(select(func.count(PendingReviewMemory.id))) or 0
         quarantined_count = session.scalar(select(func.count(QuarantinedMemory.id))) or 0
-        blocked_count = session.scalar(select(func.count(SecurityAuditEvent.id))) or 0
+        audit_total = session.scalar(select(func.count(SecurityAuditEvent.id))) or 0
+        blocked_count = session.scalar(
+            select(func.count(SecurityAuditEvent.id)).where(SecurityAuditEvent.event_type == "MEMORY_BLOCKED")
+        ) or 0
+        rejected_count = session.scalar(
+            select(func.count(SecurityAuditEvent.id)).where(SecurityAuditEvent.event_type == "QUARANTINE_REJECTED")
+        ) or 0
 
-        total = trusted_count + flagged_count + quarantined_count + blocked_count
+        total = trusted_count + flagged_count + quarantined_count + audit_total
 
         # Risk score distribution across all tables
         dist = {"0-29 (Low)": 0, "30-49 (Medium)": 0, "50-79 (High)": 0, "80-100 (Critical)": 0}
@@ -462,6 +519,7 @@ class MemoryRepository:
             "flagged_count": flagged_count,
             "quarantined_count": quarantined_count,
             "blocked_count": blocked_count,
+            "rejected_count": rejected_count,
             "threat_category_distribution": categories,
             "risk_score_distribution": dist,
             "recent_events": all_events[:10],

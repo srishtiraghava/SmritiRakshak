@@ -378,6 +378,7 @@ class MemoryService:
         reviewer_username: str,
         reviewer_role: str,
         reviewer_notes: str | None = None,
+        correlation_id: str | None = None,
     ) -> "ReviewOutcome":
         """Resolve a quarantined memory on behalf of an authenticated reviewer.
 
@@ -385,19 +386,32 @@ class MemoryService:
             The stored content is re-scanned through the *current* pipeline
             (scan_content → calculate_risk → evaluate_risk_assessment). The
             previous quarantine decision is never trusted on its own:
-            • re-scan BLOCK (critical finding or score ≥ block threshold)
-              → approval is refused; the item stays in quarantine.
-            • otherwise the reviewer's explicit decision releases it to trusted
-              memory, recording the fresh score/findings and reviewer identity.
+            • re-scan BLOCK → approval is refused; the item stays in quarantine
+              and an ``approve / refused`` review event is recorded.
+            • otherwise the item is released to trusted memory and an
+              ``approve / released`` review event is recorded.
         Reject
-            The item is removed from quarantine and a QUARANTINE_REJECTED audit
-            event is recorded with the content's SHA-256.
+            The item is removed from quarantine, a QUARANTINE_REJECTED audit
+            event is recorded (unchanged behaviour) and a ``reject / rejected``
+            review event is recorded.
+
+        Transactions (Stage D2)
+            This method owns the transaction and commits exactly once per path.
+            The repository review helpers only add/delete rows. The review event
+            and the memory transition commit together or not at all:
+            • released / rejected: any failure rolls back everything (quarantine
+              row kept, no trusted row, no audit row, no event) and re-raises.
+            • refused: if recording the refused event fails, the transaction is
+              rolled back (quarantine row untouched) and REFUSED is still
+              returned; the failure is logged safely.
 
         Reviewer identity always comes from the authenticated principal, never
-        from the request body. Any exception propagates after rollback so the
-        caller fails closed without partial writes.
+        from the request body. Logs never contain the reviewer reason, memory
+        content, findings or SQL parameters (no exc_info on database errors).
         """
         from app.db.repository import MemoryRepository
+
+        correlation_id = correlation_id or uuid.uuid4().hex
 
         # Defence in depth: the request schema already enforces this, but the
         # service must never promote content without an explicit justification,
@@ -414,16 +428,44 @@ class MemoryService:
                 db_session.rollback()
                 return ReviewOutcome(ReviewStatus.NOT_FOUND, f"Quarantined memory '{memory_id}' not found.")
 
+            event_base = dict(
+                memory_id=item.id,
+                memory_user_id=item.user_id,
+                actor_username=reviewer_username,
+                actor_role=reviewer_role,
+                reason=reviewer_notes,
+                original_risk_score=item.risk_score,
+                original_risk_level=item.risk_level,  # copied exactly (legacy values preserved)
+                correlation_id=correlation_id,
+            )
+
             if action == "approve":
                 findings = scan_content(item.content)
                 assessment = calculate_risk(findings)
                 rescan = evaluate_risk_assessment(assessment)
 
                 if rescan.decision == Decision.BLOCK:
-                    db_session.rollback()  # release the row lock, change nothing
+                    # Record the refusal while still holding the row lock. The
+                    # quarantined row is only read, never modified.
+                    MemoryRepository.add_review_event(
+                        db_session,
+                        action="approve",
+                        outcome="refused",
+                        rescan_decision=rescan.decision.value,
+                        rescan_risk_score=assessment.risk_score,
+                        **event_base,
+                    )
+                    try:
+                        db_session.commit()
+                    except Exception as exc:
+                        db_session.rollback()
+                        logger.error(
+                            "Failed to record refused approval (memory=%s, correlation_id=%s, error=%s).",
+                            memory_id, correlation_id, type(exc).__name__,
+                        )
                     logger.warning(
-                        "Approval of %s by %s refused: re-scan decision BLOCK (score=%s).",
-                        memory_id, reviewer_username, assessment.risk_score,
+                        "Approval of %s by %s refused: re-scan decision BLOCK (score=%s, correlation_id=%s).",
+                        memory_id, reviewer_username, assessment.risk_score, correlation_id,
                     )
                     return ReviewOutcome(
                         ReviewStatus.REFUSED,
@@ -444,9 +486,18 @@ class MemoryService:
                     rescan_findings=assessment.contributing_findings,
                     reviewer_notes=reviewer_notes,
                 )
+                MemoryRepository.add_review_event(
+                    db_session,
+                    action="approve",
+                    outcome="released",
+                    rescan_decision=rescan.decision.value,
+                    rescan_risk_score=assessment.risk_score,
+                    **event_base,
+                )
+                db_session.commit()  # the single commit for this path
                 logger.info(
-                    "Memory %s approved from quarantine by %s (re-scan decision=%s, score=%s).",
-                    memory_id, reviewer_username, rescan.decision.value, assessment.risk_score,
+                    "Memory %s approved from quarantine by %s (re-scan decision=%s, score=%s, correlation_id=%s).",
+                    memory_id, reviewer_username, rescan.decision.value, assessment.risk_score, correlation_id,
                 )
                 return ReviewOutcome(
                     ReviewStatus.RESOLVED,
@@ -463,7 +514,19 @@ class MemoryService:
                     reviewer_username=reviewer_username,
                     reviewer_notes=reviewer_notes,
                 )
-                logger.info("Memory %s rejected from quarantine by %s.", memory_id, reviewer_username)
+                MemoryRepository.add_review_event(
+                    db_session,
+                    action="reject",
+                    outcome="rejected",
+                    rescan_decision=None,
+                    rescan_risk_score=None,
+                    **event_base,
+                )
+                db_session.commit()  # the single commit for this path
+                logger.info(
+                    "Memory %s rejected from quarantine by %s (correlation_id=%s).",
+                    memory_id, reviewer_username, correlation_id,
+                )
                 return ReviewOutcome(
                     ReviewStatus.RESOLVED,
                     f"Memory '{memory_id}' permanently rejected and logged to audit trail.",
@@ -472,9 +535,14 @@ class MemoryService:
             db_session.rollback()
             return ReviewOutcome(ReviewStatus.INVALID, f"Unknown action: '{action}'")
 
-        except Exception:
+        except Exception as exc:
             db_session.rollback()
-            logger.error("Quarantine review failed for memory %s.", memory_id, exc_info=True)
+            # No exc_info: database exceptions embed bound SQL parameters, which
+            # would include memory content and the reviewer reason.
+            logger.error(
+                "Quarantine review failed (memory=%s, correlation_id=%s, error=%s).",
+                memory_id, correlation_id, type(exc).__name__,
+            )
             raise
 
     # ─────────────────────────────────────────────────────────────────

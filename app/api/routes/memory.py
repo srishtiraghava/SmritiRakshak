@@ -571,6 +571,9 @@ def review_quarantine_entry(
     principal; approval re-scans the content and is refused (409) if the
     current pipeline would BLOCK it.
     """
+    # Correlates the persisted review event with server logs (same convention
+    # as agent ingestion). Not returned in the response (shape unchanged).
+    correlation_id = uuid.uuid4().hex
     try:
         outcome = memory_service.review_quarantined_memory(
             db_session=db,
@@ -579,6 +582,7 @@ def review_quarantine_entry(
             reviewer_username=principal.username,
             reviewer_role=principal.role.value,
             reviewer_notes=request.reviewer_notes,
+            correlation_id=correlation_id,
         )
     except Exception:
         raise HTTPException(
