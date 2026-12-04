@@ -59,7 +59,7 @@ def client():
 def spy_service(monkeypatch):
     """Replace the service call so route-level validation can be observed."""
     spy = MagicMock(return_value=ReviewOutcome(ReviewStatus.RESOLVED, "ok"))
-    monkeypatch.setattr(memory_service_module.memory_service, "review_quarantined_memory", spy)
+    monkeypatch.setattr(MemoryService, "review_quarantined_memory", spy)
     return spy
 
 

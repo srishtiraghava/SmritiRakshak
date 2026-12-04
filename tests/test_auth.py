@@ -329,7 +329,7 @@ class TestEndpointProtection:
     @pytest.mark.parametrize("method,path,body", ADMIN_ENDPOINTS)
     def test_analyst_cannot_review_quarantine(self, client, analyst_headers, monkeypatch, method, path, body):
         called = MagicMock()
-        monkeypatch.setattr(memory_service_module.memory_service, "review_quarantined_memory", called)
+        monkeypatch.setattr(MemoryService, "review_quarantined_memory", called)
         res = _call(client, method, path, body, analyst_headers)
         assert res.status_code == 403
         called.assert_not_called()
@@ -362,11 +362,11 @@ class TestQuarantineReviewAuthorization:
     def test_reviewer_identity_comes_from_principal(self, client, admin_headers, monkeypatch):
         captured = {}
 
-        def fake_review(**kwargs):
+        def fake_review(self, **kwargs):
             captured.update(kwargs)
             return ReviewOutcome(ReviewStatus.RESOLVED, "ok")
 
-        monkeypatch.setattr(memory_service_module.memory_service, "review_quarantined_memory", fake_review)
+        monkeypatch.setattr(MemoryService, "review_quarantined_memory", fake_review)
         res = client.post(
             "/api/quarantine/q-1/review",
             json={
@@ -388,18 +388,18 @@ class TestQuarantineReviewAuthorization:
     )
     def test_outcome_mapping(self, client, admin_headers, monkeypatch, status_value, http_code):
         monkeypatch.setattr(
-            memory_service_module.memory_service,
+            MemoryService,
             "review_quarantined_memory",
-            lambda **k: ReviewOutcome(status_value, "msg"),
+            lambda self, **k: ReviewOutcome(status_value, "msg"),
         )
         res = client.post("/api/quarantine/q-1/review", json={"action": "approve", "reviewer_notes": "Verified by admin as a false positive."}, headers=admin_headers)
         assert res.status_code == http_code
 
     def test_service_exception_returns_generic_500(self, client, admin_headers, monkeypatch):
-        def boom(**kwargs):
+        def boom(self, **kwargs):
             raise RuntimeError("db password=hunter2 leaked?")
 
-        monkeypatch.setattr(memory_service_module.memory_service, "review_quarantined_memory", boom)
+        monkeypatch.setattr(MemoryService, "review_quarantined_memory", boom)
         res = client.post("/api/quarantine/q-1/review", json={"action": "approve", "reviewer_notes": "Verified by admin as a false positive."}, headers=admin_headers)
         assert res.status_code == 500
         assert "hunter2" not in res.text

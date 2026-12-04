@@ -133,6 +133,26 @@ def _install_test_auth(auth_settings: AuthSettings, agent_settings: AgentAuthSet
     invalid_key_limiter.reset()
 
 
+@pytest.fixture(autouse=True)
+def _memory_service_singleton_has_no_instance_patches():
+    """Guard against monkeypatching methods on the shared ``memory_service`` instance.
+
+    monkeypatch.setattr(instance, "method", ...) restores the original by
+    leaving a bound method in the instance __dict__, which then shadows any
+    later class-level patch (this silently disabled two DB rollback tests).
+    Patch ``MemoryService`` (the class) instead. Runs after monkeypatch
+    teardown because it is set up first (autouse fixtures precede requested ones).
+    """
+    from app.services.memory_service import memory_service
+
+    yield
+    leaked = sorted(k for k, v in vars(memory_service).items() if callable(v))
+    if leaked:
+        for name in leaked:
+            delattr(memory_service, name)
+        pytest.fail(f"Test left instance-level patches on memory_service: {leaked}. Patch MemoryService instead.")
+
+
 def bearer(settings: AuthSettings, username: str) -> dict[str, str]:
     token, _ = create_access_token(settings, username)
     return {"Authorization": f"Bearer {token}"}
