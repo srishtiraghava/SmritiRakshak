@@ -17,10 +17,19 @@ Endpoints:
 • POST /api/quarantine/{memory_id}/review: Approve or reject quarantined memory.
 • POST /api/simulate                     : Real-time attack simulator (runs inspection without database persistence).
 • GET  /api/health                       : System operational status and database connectivity.
+
+Access control (see app/api/deps.py):
+──────────────────────────────────────
+• Public           : GET /api/health.
+• agent key only   : POST /api/memories (X-SmritiRakshak-Agent-Key; see app/api/agent_deps.py).
+                     Human Bearer tokens are ignored here; agent keys are ignored elsewhere.
+• analyst or admin : dashboard stats, memory list/detail, audit events, threats, simulate.
+• admin only       : quarantine review (approve / reject).
 """
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 import uuid
 from datetime import datetime, timezone
@@ -29,17 +38,20 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 
+from app.api.agent_deps import require_agent
+from app.api.deps import Principal, require_admin, require_analyst
+from app.core.agent_auth import AgentPrincipal
 from app.core.config import APP_NAME, APP_VERSION
 from app.db.repository import MemoryRepository
 from app.db.session import engine, get_db
 from app.schemas.memory import (
+    AgentIngestionResponse,
     AuditEventItemResponse,
     DashboardStatsResponse,
     Decision,
     MemoryInput,
     MemoryItemResponse,
     MemoryListResponse,
-    MemoryProcessingResponse,
     QuarantineReviewRequest,
     QuarantineReviewResponse,
     SimulationRequest,
@@ -49,7 +61,9 @@ from app.schemas.memory import (
 from app.security.detector import scan_content
 from app.security.policy_engine import evaluate_risk_assessment
 from app.security.risk_scorer import calculate_risk
-from app.services.memory_service import memory_service
+from app.services.memory_service import AuditAttribution, ReviewStatus, memory_service
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["Memory Security"])
 
@@ -88,7 +102,10 @@ def get_health() -> dict[str, str]:
     description="Returns aggregated metrics across all physical PostgreSQL storage tiers.",
     status_code=status.HTTP_200_OK,
 )
-def get_dashboard_stats(db: Session = Depends(get_db)) -> DashboardStatsResponse:
+def get_dashboard_stats(
+    db: Session = Depends(get_db),
+    _principal: Principal = Depends(require_analyst),
+) -> DashboardStatsResponse:
     """Provide real, database-backed security telemetry for the dashboard."""
     try:
         raw_stats = MemoryRepository.get_dashboard_stats(db)
@@ -106,52 +123,95 @@ def get_dashboard_stats(db: Session = Depends(get_db)) -> DashboardStatsResponse
 
 @router.post(
     "/memories",
-    response_model=MemoryProcessingResponse,
+    response_model=AgentIngestionResponse,
+    response_model_exclude_unset=True,
     status_code=status.HTTP_200_OK,
-    summary="Inspect and Process Memory Entry",
+    summary="Inspect and Process Memory Entry (agent key required)",
     description=(
-        "Analyzes an incoming memory entry for prompt injection and sensitive credentials, "
-        "computes a bounded risk score, applies security policy, and stores approved items "
-        "in segregated PostgreSQL repositories."
+        "Agent ingestion. Requires a valid X-SmritiRakshak-Agent-Key whose agent is "
+        "permitted to write the given user_id and source. Analyzes the entry for prompt "
+        "injection and sensitive credentials, applies security policy, and stores it in "
+        "the segregated tier. Returns a minimal response unless the agent is configured "
+        "for full detail. Provenance (ingested_by, ingested_key_id, ingested_at) is "
+        "stamped server-side; reserved metadata keys are rejected with 422."
     ),
     responses={
-        200: {
-            "description": "Memory inspected. Result returned (FLAG, QUARANTINE, or BLOCK).",
-            "model": MemoryProcessingResponse,
-        },
-        201: {
-            "description": "Memory inspected, ALLOWED, and persisted in trusted memory.",
-            "model": MemoryProcessingResponse,
-        },
-        422: {"description": "Validation error (e.g. empty or oversized content)."},
+        200: {"description": "Inspected; FLAG, QUARANTINE or BLOCK."},
+        201: {"description": "Inspected, ALLOWED, and persisted in trusted memory."},
+        401: {"description": "Missing or invalid agent credentials."},
+        403: {"description": "Agent not permitted to write this user_id or source."},
+        422: {"description": "Validation error (e.g. empty content, reserved metadata key)."},
+        429: {"description": "Rate limit exceeded."},
         500: {"description": "Internal security processing failure. Safe error returned."},
+        503: {"description": "Agent authentication is not configured."},
     },
 )
 def inspect_and_store_memory(
     memory_input: MemoryInput,
     response: Response,
     db: Session = Depends(get_db),
-) -> MemoryProcessingResponse:
+    agent: AgentPrincipal = Depends(require_agent),
+) -> AgentIngestionResponse:
     """Submit a memory entry for security analysis and policy enforcement."""
+    if not agent.may_use_source(memory_input.source) or not agent.may_write_user(memory_input.user_id):
+        logger.warning(
+            "Agent %s denied: user_id or source outside its scope (source=%s).",
+            agent.agent_id, memory_input.source.value,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This agent is not permitted to write this user_id or source.",
+        )
+
+    correlation_id = uuid.uuid4().hex
+    provenance = {
+        "ingested_by": agent.agent_id,
+        "ingested_key_id": agent.key_id,
+        "ingested_at": datetime.now(timezone.utc).isoformat(),
+    }
     try:
-        result = memory_service.process_memory(memory_input, db_session=db)
-
-        # 201 Created for approved entries stored in trusted memory
-        if result.decision == Decision.ALLOW:
-            response.status_code = status.HTTP_201_CREATED
-        else:
-            response.status_code = status.HTTP_200_OK
-
-        return result
-
-    except HTTPException:
-        raise
+        result = memory_service.process_memory(
+            memory_input,
+            db_session=db,
+            provenance=provenance,
+            # BLOCK audit attribution: authenticated principal only, never request metadata.
+            audit_context=AuditAttribution(
+                agent_id=agent.agent_id,
+                agent_key_id=agent.key_id,
+                correlation_id=correlation_id,
+            ),
+        )
     except Exception:
         # Fail closed on unexpected top-level exception: suppress internal details/stack trace
+        logger.error("Ingestion failed (agent=%s, correlation_id=%s).", agent.agent_id, correlation_id)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Security processing failure. Request rejected under fail-closed policy.",
         ) from None
+
+    # 201 Created for approved entries stored in trusted memory
+    response.status_code = (
+        status.HTTP_201_CREATED if result.decision == Decision.ALLOW else status.HTTP_200_OK
+    )
+    # Never log memory content.
+    logger.info(
+        "Ingestion by agent=%s key=%s decision=%s memory_id=%s correlation_id=%s",
+        agent.agent_id, agent.key_id, result.decision.value, result.memory_id, correlation_id,
+    )
+
+    body = AgentIngestionResponse(
+        memory_id=result.memory_id,
+        decision=result.decision,
+        flagged=result.flagged,
+        timestamp=result.timestamp,
+        correlation_id=correlation_id,
+    )
+    if agent.response_detail == "full":
+        body.reason = result.reason
+        body.risk_score = result.risk_score
+        body.risk_level = result.risk_level
+        body.findings = result.findings
+    return body
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -175,6 +235,7 @@ def list_memories(
     page: int = Query(default=1, ge=1, description="Page number."),
     page_size: int = Query(default=50, ge=1, le=200, description="Items per page."),
     db: Session = Depends(get_db),
+    _principal: Principal = Depends(require_analyst),
 ) -> MemoryListResponse:
     """Query memories from their respective segregated PostgreSQL storage tiers."""
     all_items: list[MemoryItemResponse] = []
@@ -286,6 +347,7 @@ def list_memories(
 def get_memory_detail(
     memory_id: str,
     db: Session = Depends(get_db),
+    _principal: Principal = Depends(require_analyst),
 ) -> MemoryItemResponse:
     """Look up a memory across all physical tiers by its unique identifier."""
     # 1. Check trusted_memories
@@ -384,6 +446,7 @@ def list_audit_events(
     user_id: str | None = Query(default=None, description="Filter by user identifier."),
     session_id: str | None = Query(default=None, description="Filter by session identifier."),
     db: Session = Depends(get_db),
+    _principal: Principal = Depends(require_analyst),
 ) -> list[AuditEventItemResponse]:
     """Return security audit events recorded in security_audit_events."""
     rows = MemoryRepository.get_security_audit_events(db, user_id=user_id, session_id=session_id)
@@ -417,6 +480,7 @@ def list_audit_events(
 def list_threats(
     limit: int = Query(default=100, ge=1, le=500),
     db: Session = Depends(get_db),
+    _principal: Principal = Depends(require_analyst),
 ) -> list[ThreatItemResponse]:
     """Collate and return threat detection instances for security monitoring."""
     threats: list[ThreatItemResponse] = []
@@ -491,41 +555,63 @@ def list_threats(
     response_model=QuarantineReviewResponse,
     summary="Review Quarantined Memory",
     description=(
-        "Executes an authorized review decision on a quarantined memory: "
-        "'approve' releases it to trusted memory; 'reject' logs a permanent "
-        "rejection in security audit events."
+        "Admin only. 'approve' requires reviewer_notes (>= 10 non-blank characters), "
+        "re-scans the content through the current security pipeline and releases it "
+        "to trusted memory unless the re-scan BLOCKs (409, never overridable); "
+        "'reject' logs a permanent rejection in security audit events."
     ),
     status_code=status.HTTP_200_OK,
+    responses={
+        401: {"description": "Not authenticated or invalid/expired token."},
+        403: {"description": "Authenticated but not an admin."},
+        404: {"description": "Quarantined memory not found."},
+        422: {"description": "Validation error, e.g. approval without a sufficient reviewer reason."},
+        409: {"description": "Approval refused: re-scan produced a BLOCK decision."},
+    },
 )
 def review_quarantine_entry(
     memory_id: str,
     request: QuarantineReviewRequest,
     db: Session = Depends(get_db),
+    principal: Principal = Depends(require_admin),
 ) -> QuarantineReviewResponse:
-    """Process quarantine resolution with transactional integrity."""
-    success, message = MemoryRepository.review_quarantined_memory(
-        session=db,
-        memory_id=memory_id,
-        action=request.action.value,
-        reviewer_notes=request.reviewer_notes,
-    )
+    """Process quarantine resolution with transactional integrity.
 
-    if not success:
-        if "not found" in message.lower():
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=message,
-            )
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=message,
+    Requires the admin role. The reviewer identity is the authenticated
+    principal; approval re-scans the content and is refused (409) if the
+    current pipeline would BLOCK it.
+    """
+    # Correlates the persisted review event with server logs (same convention
+    # as agent ingestion). Not returned in the response (shape unchanged).
+    correlation_id = uuid.uuid4().hex
+    try:
+        outcome = memory_service.review_quarantined_memory(
+            db_session=db,
+            memory_id=memory_id,
+            action=request.action.value,
+            reviewer_username=principal.username,
+            reviewer_role=principal.role.value,
+            reviewer_notes=request.reviewer_notes,
+            correlation_id=correlation_id,
         )
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Quarantine review failed. No changes were applied.",
+        ) from None
+
+    if outcome.status == ReviewStatus.NOT_FOUND:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=outcome.message)
+    if outcome.status == ReviewStatus.REFUSED:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=outcome.message)
+    if outcome.status != ReviewStatus.RESOLVED:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=outcome.message)
 
     return QuarantineReviewResponse(
         memory_id=memory_id,
         action=request.action,
         status="resolved",
-        message=message,
+        message=outcome.message,
         timestamp=datetime.now(timezone.utc),
     )
 
@@ -547,6 +633,7 @@ def review_quarantine_entry(
 )
 def simulate_attack(
     request: SimulationRequest,
+    _principal: Principal = Depends(require_analyst),
 ) -> SimulationResponse:
     """Simulate security analysis for penetration testing and prompt evaluation."""
     # Step 1: Detect threats using live rules
