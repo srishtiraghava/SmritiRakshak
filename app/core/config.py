@@ -97,6 +97,16 @@ AGENT_KEY_SECRET: str = _env_str("SMRITI_AGENT_KEY_SECRET", "")
 AGENTS_JSON: str = _env_str("SMRITI_AGENTS_JSON", "")
 
 # ---------------------------------------------------------------------------
+# Jev shadow evaluation (Phase E1; see app/integrations/jev/settings.py)
+#
+# Disabled by default and NOT connected to ingestion. All SMRITI_JEV_* variables
+# are snapshotted here and parsed/validated by build_jev_settings(); invalid
+# values keep shadow evaluation disabled and can never affect ingestion.
+# ---------------------------------------------------------------------------
+
+JEV_ENV: dict[str, str] = {k: v for k, v in os.environ.items() if k.startswith("SMRITI_JEV_")}
+
+# ---------------------------------------------------------------------------
 # Logging (see app/core/logging_config.py). Level for the "app" logger;
 # default INFO so security audit events are emitted.
 # ---------------------------------------------------------------------------
