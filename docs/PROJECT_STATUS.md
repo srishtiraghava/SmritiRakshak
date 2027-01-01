@@ -27,7 +27,7 @@ agent request (X-SmritiRakshak-Agent-Key) → Pydantic validation → detector (
 - `docs/ARCHITECTURE.md`: original architecture; `docs/design/jev_privacy_gate_v2.md`: F2 design draft (not approved for implementation).
 - `docs/evaluation/e1c/`: sealed E1c evaluation (byte-exact, see `.gitattributes`).
 
-Branch: `security/auth-and-agent-ingestion` (not merged into `main`). Remote `origin/security/auth-and-agent-ingestion` was at `4ea32cb` before this checkpoint commit. **This checkpoint commit has not been pushed.**
+Branch: `security/auth-and-agent-ingestion` (not merged into `main`). The checkpoint commit `fb92b2b` was pushed to `origin/security/auth-and-agent-ingestion` on 2027-01-01. A pull request into `main` is to be opened for review; `main` is unchanged at `07d171e`.
 
 Outside this repository (not under version control; see §6):
 - `C:\Users\srish\SmritiRakshak\jev_f2_prototype\`: F2 reducer, egress validator, lexicons, E1d and E1e evaluations.
