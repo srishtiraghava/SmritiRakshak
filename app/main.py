@@ -12,12 +12,15 @@ from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api.routes import memory
+from app.api.routes import auth, memory
 from app.core.config import APP_DESCRIPTION, APP_NAME, APP_VERSION
+from app.core.logging_config import configure_app_logging
 
 
 def create_app() -> FastAPI:
     """Factory creating and configuring the FastAPI application instance."""
+    # Uvicorn configures only its own loggers; make app audit INFO events visible.
+    configure_app_logging()
     app = FastAPI(
         title=APP_NAME,
         version=APP_VERSION,
@@ -37,6 +40,7 @@ def create_app() -> FastAPI:
     )
 
     # Register API routes under /api
+    app.include_router(auth.router, prefix="/api")
     app.include_router(memory.router, prefix="/api")
 
     @app.get("/", include_in_schema=False)

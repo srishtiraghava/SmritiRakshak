@@ -1,0 +1,5 @@
+# Byte-exact: hashed by the E1c seal, the H1 implementation hash and the frozen-benchmark tests
+app/integrations/jev/*.py -text
+docs/evaluation/e1c/** -text
+scripts/e1c_privacy_eval.py -text
+tests/fixtures/*.jsonl -text

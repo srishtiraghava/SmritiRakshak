@@ -1,6 +1,6 @@
 ---
 name: prompt-injection-testing
-description: Create, run and maintain SmritiRakshak's labelled adversarial dataset of prompt-injection, memory-poisoning and benign look-alike cases, and execute it against the detection pipeline. Use when the user asks to write attack test cases, add red-team or false-positive cases, check whether a specific payload is caught, extend detector tests, or prepare a dataset that both the existing rule-based detector and the future Jev semantic detector can be evaluated on. Not for computing comparison metrics (use detector-validation) or auditing code (use security-review).
+description: Create, run and maintain SmritiRakshak's labelled adversarial dataset of prompt-injection, memory-poisoning and benign look-alike cases, and execute it against the detection pipeline. Use when the user asks to write attack test cases, add red-team or false-positive cases, check whether a specific payload is caught, extend detector tests, or prepare a dataset that both the existing rule-based detector and the future Jev semantic detector can be evaluated on. Not for computing comparison metrics (use detector-validation) or auditing code (use smriti-security-review).
 ---
 
 # Prompt-Injection Testing — SmritiRakshak

@@ -22,13 +22,50 @@ Design rules
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.core.config import MAX_CONTENT_LENGTH, MIN_CONTENT_LENGTH
+
+# ───────────────────────────────────────────────────────────────────
+# Reserved metadata keys (provenance / review). Only the server may set them:
+# the review workflow stamps review keys, and ingestion stamps provenance from
+# the authenticated agent. Callers sending any of them receive HTTP 422.
+# ───────────────────────────────────────────────────────────────────
+
+RESERVED_METADATA_KEYS: frozenset[str] = frozenset({
+    "reviewed_by",
+    "reviewer_role",
+    "review_action",
+    "reviewed_at",
+    "reviewer_notes",
+    "original_quarantine_risk_score",
+    "rescan_decision",
+    "rescan_risk_score",
+    "ingested_by",
+    "ingested_key_id",
+    "ingested_at",
+})
+
+_SEPARATOR_RUN = re.compile(r"[\s\-]+")
+
+
+def normalize_metadata_key(key: str) -> str:
+    """Canonical form used to detect reserved keys.
+
+    Unicode NFKC → drop format characters (zero-width etc.) → casefold →
+    trim → collapse whitespace/hyphen runs to "_". So "Reviewed-By",
+    " reviewed by ", "ｒｅｖｉｅｗｅｄ_ｂｙ" and "reviewed​_by" all map to
+    "reviewed_by".
+    """
+    text = unicodedata.normalize("NFKC", key)
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    return _SEPARATOR_RUN.sub("_", text.casefold().strip())
 
 
 # ───────────────────────────────────────────────────────────────────
@@ -134,6 +171,21 @@ class MemoryInput(BaseModel):
             raise ValueError(
                 "Content must contain at least one non-whitespace character."
             )
+        return value
+
+    @field_validator("metadata")
+    @classmethod
+    def metadata_must_not_set_reserved_keys(
+        cls, value: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        """Reject server-owned provenance/review keys (top level, normalized)."""
+        if value:
+            for key in value:
+                if normalize_metadata_key(str(key)) in RESERVED_METADATA_KEYS:
+                    raise ValueError(
+                        "metadata contains a reserved key that only the server may set "
+                        f"(reserved: {', '.join(sorted(RESERVED_METADATA_KEYS))})."
+                    )
         return value
 
     model_config = {"str_strip_whitespace": False}
@@ -286,6 +338,27 @@ class MemoryProcessingResponse(BaseModel):
     )
 
 
+class AgentIngestionResponse(BaseModel):
+    """Response returned to agents by ``POST /api/memories``.
+
+    Minimal by default (``memory_id``, ``decision``, ``flagged``, ``timestamp``,
+    ``correlation_id``) so ingestion is not a detection oracle. Agents
+    configured with ``response_detail: "full"`` also receive ``reason``,
+    ``risk_score``, ``risk_level`` and ``findings``. Unset detail fields are
+    omitted from the JSON body (memory_id is always present, possibly null).
+    """
+
+    memory_id: str | None = Field(default=None, description="ID of stored memory (None if not stored).")
+    decision: Decision
+    flagged: bool = False
+    timestamp: datetime
+    correlation_id: str = Field(..., description="Opaque ID for support/log correlation.")
+    reason: str | None = Field(default=None, description="Full-detail agents only.")
+    risk_score: int | None = Field(default=None, ge=0, le=100, description="Full-detail agents only.")
+    risk_level: RiskLevel | None = Field(default=None, description="Full-detail agents only.")
+    findings: list[DetectorFinding] | None = Field(default=None, description="Full-detail agents only.")
+
+
 # ───────────────────────────────────────────────────────────────────
 # DASHBOARD & QUERY SCHEMAS
 # ─────────────────────────────────────────────────────────────────
@@ -298,6 +371,8 @@ class DashboardStatsResponse(BaseModel):
     flagged_count: int = Field(..., ge=0)
     quarantined_count: int = Field(..., ge=0)
     blocked_count: int = Field(..., ge=0)
+    # Human review rejections (QUARANTINE_REJECTED); defaults to 0 for compatibility.
+    rejected_count: int = Field(default=0, ge=0)
     threat_category_distribution: dict[str, int] = Field(default_factory=dict)
     risk_score_distribution: dict[str, int] = Field(default_factory=dict)
     recent_events: list[dict[str, Any]] = Field(default_factory=list)
@@ -378,11 +453,102 @@ class QuarantineReviewAction(str, Enum):
     REJECT = "reject"
 
 
+MIN_APPROVAL_REASON_LENGTH = 10
+
+
+def normalize_reviewer_notes(value: str | None) -> str | None:
+    """Drop invisible format characters (zero-width etc.) and trim.
+
+    Empty, whitespace-only or invisible-only notes become None, so they can
+    never satisfy the approval-reason requirement.
+    """
+    if value is None:
+        return None
+    visible = "".join(ch for ch in value if unicodedata.category(ch) != "Cf")
+    stripped = visible.strip()
+    return stripped or None
+
+
+MIN_REASON_LETTERS = 3
+MIN_REASON_DISTINCT_CHARS = 4
+
+# Words that carry no justification on their own. A reason made up ONLY of
+# these words (in any combination or repetition) is rejected; any other word
+# makes it acceptable, so short technical explanations still pass.
+REASON_FILLER_WORDS: frozenset[str] = frozenset({
+    "a", "an", "the", "it", "is", "this", "that", "to", "me", "i", "all", "ok", "okay", "k",
+    "fine", "good", "great", "looks", "look", "seems", "lgtm", "yes", "yep", "yeah", "sure",
+    "approve", "approved", "approving", "accept", "accepted", "release", "released", "allow",
+    "allowed", "done", "na", "n", "none", "nothing", "no", "reason", "reasons", "because",
+    "test", "testing", "tested", "asdf", "qwerty", "foo", "bar", "baz", "tbd", "todo",
+    "placeholder", "lorem", "ipsum", "dolor", "sit", "amet", "x", "xx", "xxx", "etc",
+    "whatever", "misc", "see", "above", "below", "same", "as", "before", "per", "notes", "note",
+    "text",
+})
+
+_REASON_WORD = re.compile(r"[^\W_]+")  # runs of letters/digits (Unicode-aware)
+
+
+def approval_reason_problem(value: str | None) -> str | None:
+    """Return why *value* is not an acceptable approval reason, or None if it is.
+
+    Deterministic, local checks only (no external calls). After removing
+    invisible format characters and trimming, a reason must:
+      1. be at least MIN_APPROVAL_REASON_LENGTH characters long;
+      2. contain at least MIN_REASON_LETTERS letters (rejects punctuation,
+         digits or symbols only);
+      3. use at least MIN_REASON_DISTINCT_CHARS distinct letters/digits,
+         case-insensitively (rejects "aaaaaaaaaa", "abababab");
+      4. contain at least one word that is not filler/placeholder
+         (rejects "ok ok ok ok", "looks good", "lorem ipsum", "approved").
+    The same function backs the request schema and the service layer.
+    """
+    text = normalize_reviewer_notes(value)
+    if text is None:
+        return "a reason is required"
+    if len(text) < MIN_APPROVAL_REASON_LENGTH:
+        return f"the reason must be at least {MIN_APPROVAL_REASON_LENGTH} characters"
+    if sum(ch.isalpha() for ch in text) < MIN_REASON_LETTERS:
+        return "the reason must contain words, not only punctuation, digits or symbols"
+    if len({ch.casefold() for ch in text if ch.isalnum()}) < MIN_REASON_DISTINCT_CHARS:
+        return "the reason must not be a repeated character or pattern"
+    words = [w.casefold() for w in _REASON_WORD.findall(text)]
+    if not any(w not in REASON_FILLER_WORDS for w in words):
+        return "the reason must explain the decision, not only filler or placeholder words"
+    return None
+
+
+def is_valid_approval_reason(value: str | None) -> bool:
+    """True when *value* passes every rule in approval_reason_problem()."""
+    return approval_reason_problem(value) is None
+
+
 class QuarantineReviewRequest(BaseModel):
-    """Request payload for reviewing and resolving a quarantined memory."""
+    """Request payload for reviewing and resolving a quarantined memory.
+
+    ``reviewer_notes`` is REQUIRED for ``approve`` and must pass
+    approval_reason_problem() (length, letters, distinct characters, not
+    filler-only). Approval is an
+    administrator override that releases content into trusted memory, so it
+    must carry an explicit justification. Notes remain optional for
+    ``reject``. Notes are stored trimmed; whitespace-only notes count as absent.
+    """
 
     action: QuarantineReviewAction
     reviewer_notes: str | None = Field(default=None, max_length=1000)
+
+    @field_validator("reviewer_notes")
+    @classmethod
+    def _trim_notes(cls, value: str | None) -> str | None:
+        return normalize_reviewer_notes(value)
+
+    @model_validator(mode="after")
+    def _approval_requires_reason(self) -> "QuarantineReviewRequest":
+        if self.action == QuarantineReviewAction.APPROVE:
+            problem = approval_reason_problem(self.reviewer_notes)
+            if problem is not None:
+                raise ValueError(f"reviewer_notes is required to approve: {problem}.")
+        return self
 
 
 class QuarantineReviewResponse(BaseModel):

@@ -9,6 +9,7 @@ and repository queries across the segregated memory tables.
 from __future__ import annotations
 
 import hashlib
+from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import func, select
@@ -17,6 +18,7 @@ from sqlalchemy.orm import Session
 from app.db.models import (
     PendingReviewMemory,
     QuarantinedMemory,
+    ReviewEvent,
     SecurityAuditEvent,
     TrustedMemory,
 )
@@ -134,11 +136,18 @@ class MemoryRepository:
         source: str,
         findings: list[DetectorFinding],
         content: str,
+        agent_id: str | None = None,
+        agent_key_id: str | None = None,
+        correlation_id: str | None = None,
     ) -> SecurityAuditEvent:
         """Record a security audit event for a BLOCKED memory entry.
 
         Security Note: The original malicious content is NOT stored as trusted
         memory. Its cryptographic SHA-256 hash is recorded instead.
+
+        Attribution (Stage D3): agent_id / agent_key_id / correlation_id come
+        only from the authenticated agent principal via the service; they are
+        NULL for internal / non-agent writes. Public identifiers only.
         """
         evidence_summary = "; ".join(f.evidence for f in findings if f.evidence)
         record = SecurityAuditEvent(
@@ -154,6 +163,9 @@ class MemoryRepository:
             findings_json=[f.model_dump() for f in findings],
             sanitized_evidence=evidence_summary if evidence_summary else None,
             content_sha256=_hash_content(content),
+            agent_id=agent_id,
+            agent_key_id=agent_key_id,
+            correlation_id=correlation_id,
         )
         session.add(record)
         return record
@@ -251,71 +263,143 @@ class MemoryRepository:
         return session.scalar(stmt)
 
     @staticmethod
-    def review_quarantined_memory(
-        session: Session,
-        memory_id: str,
-        action: str,
-        reviewer_notes: str | None = None,
-    ) -> tuple[bool, str]:
-        """Execute a secure, transactional quarantine resolution workflow.
+    def get_quarantined_memory_for_update(
+        session: Session, memory_id: str
+    ) -> QuarantinedMemory | None:
+        """Fetch a quarantined memory with a row lock (SELECT … FOR UPDATE).
 
-        - 'approve': Moves the item from quarantined_memories to trusted_memories
-                     with review annotations, preserving audit history.
-        - 'reject': Permanently deletes from quarantine and registers a permanent
-                    BLOCK entry in security_audit_events with content SHA-256.
+        Serialises concurrent review actions on the same item so it cannot be
+        approved and rejected (or approved twice) at the same time.
         """
-        item = session.scalar(
-            select(QuarantinedMemory).where(QuarantinedMemory.id == memory_id)
+        stmt = (
+            select(QuarantinedMemory)
+            .where(QuarantinedMemory.id == memory_id)
+            .with_for_update()
         )
-        if not item:
-            return False, f"Quarantined memory '{memory_id}' not found."
+        return session.scalar(stmt)
 
-        if action == "approve":
-            meta = dict(item.metadata_json or {})
-            meta["reviewed_by"] = "security_officer"
-            meta["review_action"] = "approved_from_quarantine"
-            if reviewer_notes:
-                meta["reviewer_notes"] = reviewer_notes
+    @staticmethod
+    def approve_quarantined_memory(
+        session: Session,
+        item: QuarantinedMemory,
+        reviewer_username: str,
+        reviewer_role: str,
+        rescan_risk_score: int,
+        rescan_risk_level: str,
+        rescan_decision: str,
+        rescan_findings: list[DetectorFinding],
+        reviewer_notes: str | None = None,
+    ) -> None:
+        """Stage moving a quarantined item to trusted_memories (no commit).
 
-            trusted_record = TrustedMemory(
-                id=item.id,
-                content=item.content,
-                source=item.source,
-                user_id=item.user_id,
-                session_id=item.session_id,
-                decision="allow",
-                risk_score=item.risk_score,
-                risk_level=item.risk_level,
-                metadata_json=meta,
-                findings_json=item.findings_json,
-            )
-            session.add(trusted_record)
-            session.delete(item)
-            session.commit()
-            return True, f"Memory '{memory_id}' released to trusted memory repository."
+        The caller (MemoryService.review_quarantined_memory) is responsible for
+        re-scanning the content and refusing approval when the re-scan BLOCKs.
+        The stored risk score and findings come from the fresh re-scan, and
+        reviewer identity comes from the authenticated principal. Review keys
+        overwrite any caller-supplied metadata keys with the same names.
 
-        elif action == "reject":
-            reason = f"Quarantined memory permanently rejected by reviewer: {reviewer_notes or 'No notes provided'}"
-            audit_record = SecurityAuditEvent(
-                id=item.id,
-                event_type="QUARANTINE_REJECTED",
-                decision="block",
-                reason=reason,
-                risk_score=item.risk_score,
-                risk_level=item.risk_level,
-                user_id=item.user_id,
-                session_id=item.session_id,
-                source=item.source,
-                findings_json=item.findings_json,
-                sanitized_evidence=item.quarantine_reason,
-                content_sha256=_hash_content(item.content),
-            )
-            session.add(audit_record)
-            session.delete(item)
-            session.commit()
-            return True, f"Memory '{memory_id}' permanently rejected and logged to audit trail."
+        Does NOT commit: the service commits this together with the review
+        event in a single transaction (Stage D2).
+        """
+        meta = dict(item.metadata_json or {})
+        meta["reviewed_by"] = reviewer_username
+        meta["reviewer_role"] = reviewer_role
+        meta["review_action"] = "approved_from_quarantine"
+        meta["reviewed_at"] = datetime.now(timezone.utc).isoformat()
+        meta["original_quarantine_risk_score"] = item.risk_score
+        meta["rescan_decision"] = rescan_decision
+        meta["rescan_risk_score"] = rescan_risk_score
+        meta.pop("reviewer_notes", None)
+        if reviewer_notes:
+            meta["reviewer_notes"] = reviewer_notes
 
-        return False, f"Unknown action: '{action}'"
+        trusted_record = TrustedMemory(
+            id=item.id,
+            content=item.content,
+            source=item.source,
+            user_id=item.user_id,
+            session_id=item.session_id,
+            decision="allow",
+            risk_score=rescan_risk_score,
+            risk_level=rescan_risk_level,
+            metadata_json=meta,
+            findings_json=[f.model_dump(mode="json") for f in rescan_findings],
+        )
+        session.add(trusted_record)
+        session.delete(item)
+
+    @staticmethod
+    def reject_quarantined_memory(
+        session: Session,
+        item: QuarantinedMemory,
+        reviewer_username: str,
+        reviewer_notes: str | None = None,
+    ) -> None:
+        """Stage deleting a quarantined item and adding a QUARANTINE_REJECTED audit event.
+
+        Does NOT commit: the service commits this together with the review
+        event in a single transaction (Stage D2).
+        """
+        reason = (
+            f"Quarantined memory permanently rejected by reviewer "
+            f"'{reviewer_username}': {reviewer_notes or 'No notes provided'}"
+        )
+        audit_record = SecurityAuditEvent(
+            id=item.id,
+            event_type="QUARANTINE_REJECTED",
+            decision="block",
+            reason=reason,
+            risk_score=item.risk_score,
+            risk_level=item.risk_level,
+            user_id=item.user_id,
+            session_id=item.session_id,
+            source=item.source,
+            findings_json=item.findings_json,
+            sanitized_evidence=item.quarantine_reason,
+            content_sha256=_hash_content(item.content),
+        )
+        session.add(audit_record)
+        session.delete(item)
+
+    @staticmethod
+    def add_review_event(
+        session: Session,
+        *,
+        memory_id: str,
+        memory_user_id: str,
+        action: str,
+        outcome: str,
+        actor_username: str,
+        actor_role: str,
+        reason: str | None,
+        original_risk_score: int,
+        original_risk_level: str,
+        rescan_decision: str | None,
+        rescan_risk_score: int | None,
+        correlation_id: str,
+    ) -> ReviewEvent:
+        """Stage one append-only review_events row (no commit).
+
+        ``id`` and ``created_at`` are set by the database (gen_random_uuid(),
+        and a trigger that forces now()). No content, findings or content hash
+        are stored. Database CHECK constraints validate the row on flush.
+        """
+        event = ReviewEvent(
+            memory_id=memory_id,
+            memory_user_id=memory_user_id,
+            action=action,
+            outcome=outcome,
+            actor_username=actor_username,
+            actor_role=actor_role,
+            reason=reason,
+            original_risk_score=original_risk_score,
+            original_risk_level=original_risk_level,
+            rescan_decision=rescan_decision,
+            rescan_risk_score=rescan_risk_score,
+            correlation_id=correlation_id,
+        )
+        session.add(event)
+        return event
 
     @staticmethod
     def get_dashboard_stats(session: Session) -> dict[str, Any]:
@@ -325,15 +409,26 @@ class MemoryRepository:
         - trusted_count: SELECT COUNT(*) FROM trusted_memories
         - flagged_count: SELECT COUNT(*) FROM pending_review_memories
         - quarantined_count: SELECT COUNT(*) FROM quarantined_memories
-        - blocked_count: SELECT COUNT(*) FROM security_audit_events
-        - total_processed: Sum of the 4 physical tiers (excludes Attack Simulator)
+        - blocked_count: COUNT(*) FROM security_audit_events WHERE event_type = 'MEMORY_BLOCKED'
+          (ingestion BLOCKs only)
+        - rejected_count: COUNT(*) FROM security_audit_events WHERE event_type = 'QUARANTINE_REJECTED'
+          (human review rejections)
+        - total_processed: trusted + flagged + quarantined + every security_audit_events row,
+          i.e. each processed memory counted once in its current tier (excludes Attack Simulator)
+        review_events is never read here, so review actions cannot inflate any count.
         """
         trusted_count = session.scalar(select(func.count(TrustedMemory.id))) or 0
         flagged_count = session.scalar(select(func.count(PendingReviewMemory.id))) or 0
         quarantined_count = session.scalar(select(func.count(QuarantinedMemory.id))) or 0
-        blocked_count = session.scalar(select(func.count(SecurityAuditEvent.id))) or 0
+        audit_total = session.scalar(select(func.count(SecurityAuditEvent.id))) or 0
+        blocked_count = session.scalar(
+            select(func.count(SecurityAuditEvent.id)).where(SecurityAuditEvent.event_type == "MEMORY_BLOCKED")
+        ) or 0
+        rejected_count = session.scalar(
+            select(func.count(SecurityAuditEvent.id)).where(SecurityAuditEvent.event_type == "QUARANTINE_REJECTED")
+        ) or 0
 
-        total = trusted_count + flagged_count + quarantined_count + blocked_count
+        total = trusted_count + flagged_count + quarantined_count + audit_total
 
         # Risk score distribution across all tables
         dist = {"0-29 (Low)": 0, "30-49 (Medium)": 0, "50-79 (High)": 0, "80-100 (Critical)": 0}
@@ -434,6 +529,7 @@ class MemoryRepository:
             "flagged_count": flagged_count,
             "quarantined_count": quarantined_count,
             "blocked_count": blocked_count,
+            "rejected_count": rejected_count,
             "threat_category_distribution": categories,
             "risk_score_distribution": dist,
             "recent_events": all_events[:10],

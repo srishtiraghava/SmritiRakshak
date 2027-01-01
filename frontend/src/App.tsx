@@ -8,10 +8,54 @@ import { ThreatsPage } from './pages/ThreatsPage';
 import { QuarantinePage } from './pages/QuarantinePage';
 import { AuditTrailPage } from './pages/AuditTrailPage';
 import { SimulatorPage } from './pages/SimulatorPage';
-import { api } from './api/client';
-import { DashboardStatsResponse, HealthResponse, MemoryItemResponse } from './api/types';
+import { LoginScreen } from './components/LoginScreen';
+import { api, onUnauthorized } from './api/client';
+import { AuthSession, DashboardStatsResponse, HealthResponse, MemoryItemResponse } from './api/types';
 
+/**
+ * Authentication gate. The console (and its polling) only mounts once a
+ * session exists; any 401 or token expiry returns the user to sign-in.
+ */
 export const App: React.FC = () => {
+  const [session, setSession] = useState<AuthSession | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(
+    () =>
+      onUnauthorized(() => {
+        setSession(null);
+        setNotice('Your session expired or is no longer valid. Please sign in again.');
+      }),
+    [],
+  );
+
+  const handleLogout = () => {
+    api.logout();
+    setNotice(null);
+    setSession(null);
+  };
+
+  if (!session) {
+    return (
+      <LoginScreen
+        notice={notice}
+        onAuthenticated={(next) => {
+          setNotice(null);
+          setSession(next);
+        }}
+      />
+    );
+  }
+
+  return <Console session={session} onLogout={handleLogout} />;
+};
+
+interface ConsoleProps {
+  session: AuthSession;
+  onLogout: () => void;
+}
+
+const Console: React.FC<ConsoleProps> = ({ session, onLogout }) => {
   const [currentScreen, setCurrentScreen] = useState<ScreenId>('overview');
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [stats, setStats] = useState<DashboardStatsResponse | null>(null);
@@ -95,6 +139,8 @@ export const App: React.FC = () => {
         navigationOpen={navigationOpen}
         onToggleNavigation={() => setNavigationOpen((open) => !open)}
         onRefresh={fetchTelemetry}
+        session={session}
+        onLogout={onLogout}
       />
 
       <div className="app-workspace">
@@ -128,6 +174,7 @@ export const App: React.FC = () => {
             <QuarantinePage
               onSelectMemory={setActiveModalMemory}
               onRefreshStats={fetchTelemetry}
+              canReview={session.role === 'admin'}
             />
           )}
 

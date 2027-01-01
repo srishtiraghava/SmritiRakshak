@@ -1,5 +1,5 @@
 ---
-name: security-review
+name: smriti-security-review
 description: Security audit of SmritiRakshak's memory firewall: trust boundaries from Pydantic validation through detection, finding normalization, risk scoring, policy and segregated PostgreSQL persistence, with particular focus on a current or planned Jev semantic-detector integration. Use when the user asks for a security review or audit of SmritiRakshak, wants a Jev integration or detector change reviewed before merge, asks whether provider failures/timeouts are fail-safe, or asks whether malicious content can reach trusted memory. Produces severity-ranked findings with file:line evidence.
 ---
 

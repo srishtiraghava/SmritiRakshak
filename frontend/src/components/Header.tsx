@@ -1,6 +1,6 @@
 import React from 'react';
-import { Database, Menu, RefreshCw, Shield, X } from 'lucide-react';
-import { HealthResponse } from '../api/types';
+import { Database, LogOut, Menu, RefreshCw, Shield, X } from 'lucide-react';
+import { AuthSession, HealthResponse } from '../api/types';
 
 interface HeaderProps {
   health: HealthResponse | null;
@@ -8,6 +8,8 @@ interface HeaderProps {
   navigationOpen: boolean;
   onToggleNavigation: () => void;
   onRefresh: () => void;
+  session: AuthSession;
+  onLogout: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -16,6 +18,8 @@ export const Header: React.FC<HeaderProps> = ({
   navigationOpen,
   onToggleNavigation,
   onRefresh,
+  session,
+  onLogout,
 }) => {
   const healthy = health?.status === 'healthy';
   const databaseConnected = health?.database === 'connected';
@@ -70,6 +74,19 @@ export const Header: React.FC<HeaderProps> = ({
           title="Refresh service status and telemetry"
         >
           <RefreshCw size={16} className={loading ? 'animate-spin' : ''} />
+        </button>
+        <div className="health-item" title={`Signed in as ${session.username} (${session.role})`}>
+          <span>{session.username}</span>
+          <span className="health-value">{session.role}</span>
+        </div>
+        <button
+          className="icon-button"
+          type="button"
+          onClick={onLogout}
+          aria-label="Sign out"
+          title="Sign out"
+        >
+          <LogOut size={16} />
         </button>
       </div>
     </header>

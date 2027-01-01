@@ -59,7 +59,7 @@ Repository      (Not trusted)     (Not trusted)       (Never trusted)
 | **Risk Scorer** | `app/security/risk_scorer.py` | Deduplicates findings by signature `(detector_name, category, evidence)`. Computes raw points, applies configurable weights, clamps the score strictly between `0` and `100`, maps score to a `RiskLevel`, and produces an audit breakdown string. |
 | **Policy Engine** | `app/security/policy_engine.py` | Applies decision thresholds (`ALLOW`, `FLAG`, `QUARANTINE`, `BLOCK`). Enforces the **Critical Severity Override**: any finding with `Severity.CRITICAL` forces `BLOCK` regardless of numeric score. Validates numeric score safety. |
 | **Memory Service** | `app/services/memory_service.py` | Coordinates the full 5-step pipeline. Maintains separate in-memory repositories for each decision tier. Ensures `FLAG` and `QUARANTINE` records are never returned by trusted queries (`get_trusted_memories`). Framework-independent (pure Python). |
-| **API Routes** | `app/api/routes/memory.py` | Exposes `POST /api/memories` and `GET /api/health`. Sets HTTP status codes (`201 Created` for `ALLOW`, `200 OK` for evaluated decisions, `422` on validation errors). Masks internal stack traces. |
+| **API Routes** | `app/api/routes/memory.py` | Exposes `POST /api/memories` (requires a per-agent `X-SmritiRakshak-Agent-Key`; see `app/api/agent_deps.py` and `app/core/agent_auth.py`) and `GET /api/health`. Sets HTTP status codes (`201 Created` for `ALLOW`, `200 OK` for evaluated decisions, `422` on validation errors). Masks internal stack traces. |
 | **Main App** | `app/main.py` | Instantiates FastAPI, registers OpenAPI metadata, configures `/docs` Swagger UI, and attaches a centralized exception safety handler. |
 
 ---

@@ -6,28 +6,29 @@ import sys
 import hashlib
 
 import psycopg
-from sqlalchemy import create_engine, text, select
+import pytest
+from sqlalchemy import text, select
 from sqlalchemy.orm import sessionmaker, Session
 
-from app.core.config import TEST_DATABASE_URL
 from app.db.base import Base
 from app.db.models import TrustedMemory, PendingReviewMemory, QuarantinedMemory, SecurityAuditEvent
 from app.db.repository import MemoryRepository
 from app.schemas.memory import DetectorFinding, Severity, MemoryInput, MemorySource
 from app.services.memory_service import MemoryService
+from tests.db_safety import make_disposable_engine, truncate_security_tables
+
+# Every test in this module requires a disposable local *_test database.
+pytestmark = pytest.mark.db
 
 
 def _make_engine():
-    return create_engine(TEST_DATABASE_URL, pool_pre_ping=True)
+    """Guarded engine: aborts the run unless the target is a local *_test DB."""
+    return make_disposable_engine()
 
 
 def _truncate_all(session: Session):
-    """Clean all test data."""
-    session.execute(text("DELETE FROM trusted_memories"))
-    session.execute(text("DELETE FROM pending_review_memories"))
-    session.execute(text("DELETE FROM quarantined_memories"))
-    session.execute(text("DELETE FROM security_audit_events"))
-    session.commit()
+    """Clean all test data (re-verifies the connected database first)."""
+    truncate_security_tables(session)
 
 
 def test_connection():

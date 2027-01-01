@@ -38,6 +38,7 @@ import logging
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from enum import Enum
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -49,12 +50,48 @@ from app.schemas.memory import (
     MemoryProcessingResponse,
     RiskLevel,
     Severity,
+    approval_reason_problem,
+    normalize_reviewer_notes,
 )
 from app.security.detector import scan_content
 from app.security.policy_engine import evaluate_risk_assessment
 from app.security.risk_scorer import calculate_risk
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class AuditAttribution:
+    """Server-derived attribution for an ingestion BLOCK audit event (Stage D3).
+
+    Built ONLY from the authenticated agent principal and the route's
+    correlation ID — never from request metadata. Contains public identifiers
+    only (agent id, public key id, correlation id): never a raw key, the HMAC
+    secret or a key digest.
+    """
+
+    agent_id: str
+    agent_key_id: str
+    correlation_id: str
+
+
+class ReviewStatus(str, Enum):
+    """Outcome category of a quarantine review request."""
+
+    RESOLVED = "resolved"
+    NOT_FOUND = "not_found"
+    REFUSED = "refused"      # approval refused because the re-scan BLOCKed
+    INVALID = "invalid"
+
+
+@dataclass(frozen=True)
+class ReviewOutcome:
+    """Result of MemoryService.review_quarantined_memory."""
+
+    status: ReviewStatus
+    message: str
+    rescan_decision: Decision | None = None
+    rescan_risk_score: int | None = None
 
 
 @dataclass
@@ -105,6 +142,8 @@ class MemoryService:
         self,
         memory_entry: MemoryInput | dict[str, Any],
         db_session: Session | None = None,
+        provenance: dict[str, Any] | None = None,
+        audit_context: AuditAttribution | None = None,
     ) -> MemoryProcessingResponse:
         """Execute the full 5-step security pipeline on an incoming memory entry.
 
@@ -115,6 +154,15 @@ class MemoryService:
         db_session : Session | None
             Optional SQLAlchemy session. When provided, the memory is
             persisted to PostgreSQL; otherwise, stored in-memory.
+        provenance : dict | None
+            Server-derived provenance (e.g. ``ingested_by`` from the
+            authenticated agent). Merged into the stored metadata *after*
+            validation, so callers can never supply these keys themselves
+            (MemoryInput rejects reserved keys). Never taken from the request.
+        audit_context : AuditAttribution | None
+            Authenticated agent attribution persisted on MEMORY_BLOCKED audit
+            events (agent_id, agent_key_id, correlation_id). None for internal /
+            non-agent callers, which leaves those columns NULL.
 
         Returns
         -------
@@ -134,6 +182,12 @@ class MemoryService:
         except Exception as validation_err:
             # Let validation errors raise or fail closed
             raise validation_err
+
+        if provenance:
+            # model_copy skips re-validation on purpose: the reserved keys being
+            # added here are server-owned and must not trip the caller-facing check.
+            merged_metadata = {**(validated_input.metadata or {}), **provenance}
+            validated_input = validated_input.model_copy(update={"metadata": merged_metadata})
 
         # Steps 2-5: Detection, Scoring, Policy, Storage (with fail-closed protection)
         try:
@@ -203,6 +257,7 @@ class MemoryService:
                     risk_level=risk_assessment.risk_level.value,
                     findings=findings,
                     reason=policy_decision.reason,
+                    audit_context=audit_context,
                 )
 
             return MemoryProcessingResponse(
@@ -252,10 +307,12 @@ class MemoryService:
         risk_level: str,
         findings: list[DetectorFinding],
         reason: str,
+        audit_context: AuditAttribution | None = None,
     ) -> None:
         """Write to PostgreSQL via MemoryRepository. Fail-closed on error.
 
         If the DB write fails, roll back and let the caller fail closed.
+        Only the BLOCK branch uses ``audit_context`` (written in the same INSERT).
         """
         # Import here to avoid circular imports and keep the in-memory
         # path free of database dependencies
@@ -317,18 +374,203 @@ class MemoryService:
                     source=validated_input.source.value,
                     findings=findings,
                     content=validated_input.content,
+                    agent_id=audit_context.agent_id if audit_context else None,
+                    agent_key_id=audit_context.agent_key_id if audit_context else None,
+                    correlation_id=audit_context.correlation_id if audit_context else None,
                 )
 
             db_session.commit()
 
-        except Exception:
+        except Exception as exc:
             db_session.rollback()
+            # No exc_info: database exceptions embed bound SQL parameters, which
+            # would include memory content and detector evidence.
             logger.error(
-                "Database persistence failed for memory %s (decision=%s). "
+                "Database persistence failed (memory=%s, decision=%s, correlation_id=%s, error=%s). "
                 "Request will fail closed.",
                 entry_id,
                 decision.value,
-                exc_info=True,
+                audit_context.correlation_id if audit_context else "-",
+                type(exc).__name__,
+            )
+            raise
+
+    # ─────────────────────────────────────────────────────────────────
+    # Quarantine Review (PostgreSQL)
+    # ─────────────────────────────────────────────────────────────────
+
+    def review_quarantined_memory(
+        self,
+        db_session: Session,
+        memory_id: str,
+        action: str,
+        reviewer_username: str,
+        reviewer_role: str,
+        reviewer_notes: str | None = None,
+        correlation_id: str | None = None,
+    ) -> "ReviewOutcome":
+        """Resolve a quarantined memory on behalf of an authenticated reviewer.
+
+        Approve
+            The stored content is re-scanned through the *current* pipeline
+            (scan_content → calculate_risk → evaluate_risk_assessment). The
+            previous quarantine decision is never trusted on its own:
+            • re-scan BLOCK → approval is refused; the item stays in quarantine
+              and an ``approve / refused`` review event is recorded.
+            • otherwise the item is released to trusted memory and an
+              ``approve / released`` review event is recorded.
+        Reject
+            The item is removed from quarantine, a QUARANTINE_REJECTED audit
+            event is recorded (unchanged behaviour) and a ``reject / rejected``
+            review event is recorded.
+
+        Transactions (Stage D2)
+            This method owns the transaction and commits exactly once per path.
+            The repository review helpers only add/delete rows. The review event
+            and the memory transition commit together or not at all:
+            • released / rejected: any failure rolls back everything (quarantine
+              row kept, no trusted row, no audit row, no event) and re-raises.
+            • refused: if recording the refused event fails, the transaction is
+              rolled back (quarantine row untouched) and REFUSED is still
+              returned; the failure is logged safely.
+
+        Reviewer identity always comes from the authenticated principal, never
+        from the request body. Logs never contain the reviewer reason, memory
+        content, findings or SQL parameters (no exc_info on database errors).
+        """
+        from app.db.repository import MemoryRepository
+
+        correlation_id = correlation_id or uuid.uuid4().hex
+
+        # Defence in depth: the request schema already enforces this, but the
+        # service must never promote content without an explicit justification,
+        # regardless of caller. Checked before any row lock is taken.
+        reviewer_notes = normalize_reviewer_notes(reviewer_notes)
+        if action == "approve":
+            problem = approval_reason_problem(reviewer_notes)
+            if problem is not None:
+                return ReviewOutcome(ReviewStatus.INVALID, f"Approval refused: {problem}.")
+
+        try:
+            item = MemoryRepository.get_quarantined_memory_for_update(db_session, memory_id)
+            if item is None:
+                db_session.rollback()
+                return ReviewOutcome(ReviewStatus.NOT_FOUND, f"Quarantined memory '{memory_id}' not found.")
+
+            event_base = dict(
+                memory_id=item.id,
+                memory_user_id=item.user_id,
+                actor_username=reviewer_username,
+                actor_role=reviewer_role,
+                reason=reviewer_notes,
+                original_risk_score=item.risk_score,
+                original_risk_level=item.risk_level,  # copied exactly (legacy values preserved)
+                correlation_id=correlation_id,
+            )
+
+            if action == "approve":
+                findings = scan_content(item.content)
+                assessment = calculate_risk(findings)
+                rescan = evaluate_risk_assessment(assessment)
+
+                if rescan.decision == Decision.BLOCK:
+                    # Record the refusal while still holding the row lock. The
+                    # quarantined row is only read, never modified.
+                    MemoryRepository.add_review_event(
+                        db_session,
+                        action="approve",
+                        outcome="refused",
+                        rescan_decision=rescan.decision.value,
+                        rescan_risk_score=assessment.risk_score,
+                        **event_base,
+                    )
+                    try:
+                        db_session.commit()
+                    except Exception as exc:
+                        db_session.rollback()
+                        logger.error(
+                            "Failed to record refused approval (memory=%s, correlation_id=%s, error=%s).",
+                            memory_id, correlation_id, type(exc).__name__,
+                        )
+                    logger.warning(
+                        "Approval of %s by %s refused: re-scan decision BLOCK (score=%s, correlation_id=%s).",
+                        memory_id, reviewer_username, assessment.risk_score, correlation_id,
+                    )
+                    return ReviewOutcome(
+                        ReviewStatus.REFUSED,
+                        f"Approval refused: re-scan of memory '{memory_id}' produced a BLOCK decision "
+                        f"(risk score {assessment.risk_score}). It remains in quarantine.",
+                        rescan_decision=rescan.decision,
+                        rescan_risk_score=assessment.risk_score,
+                    )
+
+                MemoryRepository.approve_quarantined_memory(
+                    session=db_session,
+                    item=item,
+                    reviewer_username=reviewer_username,
+                    reviewer_role=reviewer_role,
+                    rescan_risk_score=assessment.risk_score,
+                    rescan_risk_level=assessment.risk_level.value,
+                    rescan_decision=rescan.decision.value,
+                    rescan_findings=assessment.contributing_findings,
+                    reviewer_notes=reviewer_notes,
+                )
+                MemoryRepository.add_review_event(
+                    db_session,
+                    action="approve",
+                    outcome="released",
+                    rescan_decision=rescan.decision.value,
+                    rescan_risk_score=assessment.risk_score,
+                    **event_base,
+                )
+                db_session.commit()  # the single commit for this path
+                logger.info(
+                    "Memory %s approved from quarantine by %s (re-scan decision=%s, score=%s, correlation_id=%s).",
+                    memory_id, reviewer_username, rescan.decision.value, assessment.risk_score, correlation_id,
+                )
+                return ReviewOutcome(
+                    ReviewStatus.RESOLVED,
+                    f"Memory '{memory_id}' re-scanned (decision: {rescan.decision.value}, "
+                    f"risk score {assessment.risk_score}) and released to trusted memory repository.",
+                    rescan_decision=rescan.decision,
+                    rescan_risk_score=assessment.risk_score,
+                )
+
+            if action == "reject":
+                MemoryRepository.reject_quarantined_memory(
+                    session=db_session,
+                    item=item,
+                    reviewer_username=reviewer_username,
+                    reviewer_notes=reviewer_notes,
+                )
+                MemoryRepository.add_review_event(
+                    db_session,
+                    action="reject",
+                    outcome="rejected",
+                    rescan_decision=None,
+                    rescan_risk_score=None,
+                    **event_base,
+                )
+                db_session.commit()  # the single commit for this path
+                logger.info(
+                    "Memory %s rejected from quarantine by %s (correlation_id=%s).",
+                    memory_id, reviewer_username, correlation_id,
+                )
+                return ReviewOutcome(
+                    ReviewStatus.RESOLVED,
+                    f"Memory '{memory_id}' permanently rejected and logged to audit trail.",
+                )
+
+            db_session.rollback()
+            return ReviewOutcome(ReviewStatus.INVALID, f"Unknown action: '{action}'")
+
+        except Exception as exc:
+            db_session.rollback()
+            # No exc_info: database exceptions embed bound SQL parameters, which
+            # would include memory content and the reviewer reason.
+            logger.error(
+                "Quarantine review failed (memory=%s, correlation_id=%s, error=%s).",
+                memory_id, correlation_id, type(exc).__name__,
             )
             raise
 

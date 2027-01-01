@@ -131,6 +131,47 @@ python -m pytest tests/test_memory_api.py -v
 
 ## 7. Example API Requests & Responses
 
+### Authentication (breaking change)
+
+`POST /api/memories` requires a per-agent key in the `X-SmritiRakshak-Agent-Key`
+header. Human Bearer tokens are **not** accepted there, and agent keys are not
+accepted anywhere else.
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/memories   -H "Content-Type: application/json"   -H "X-SmritiRakshak-Agent-Key: $SMRITI_AGENT_KEY"   -d '{"content": "The user prefers dark mode.", "source": "conversation", "user_id": "support:42"}'
+```
+
+| Status | Meaning |
+|---|---|
+| 401 | Missing, malformed, unknown, revoked or expired key |
+| 403 | Key valid, but the agent may not write this `user_id` or `source` |
+| 422 | Validation error, including reserved metadata keys (`reviewed_by`, `ingested_by`, …) |
+| 429 | Agent rate limit, or too many invalid keys from this IP |
+| 503 | Agent authentication not configured on the server |
+
+Configure agents with `SMRITI_AGENT_KEY_SECRET` and `SMRITI_AGENTS_JSON`
+(see `.env.example`), and create keys with
+`.venv/Scripts/python scripts/create_agent_key.py <agent_id>`.
+
+**Responses are minimal by default** (`memory_id`, `decision`, `flagged`,
+`timestamp`, `correlation_id`). Agents configured with
+`"response_detail": "full"` also receive `reason`, `risk_score`, `risk_level`
+and `findings`, as shown in the examples below. Provenance (`ingested_by`,
+`ingested_key_id`, `ingested_at`) is stamped into stored metadata by the server.
+
+Minimal response example:
+```json
+{
+  "memory_id": null,
+  "decision": "block",
+  "flagged": false,
+  "timestamp": "2026-11-15T22:00:00Z",
+  "correlation_id": "9f2c4e0a6b1d4f7e8a3c5b2d1e0f9a8b"
+}
+```
+
+The examples below show **full-detail** responses (each also includes `correlation_id`).
+
 ### A. Legitimate Memory (Allowed)
 
 **Request (`POST /api/memories`)**:
@@ -236,7 +277,7 @@ python -m pytest tests/test_memory_api.py -v
 SmritiRakshak is currently an early-stage prototype (Milestone 1: Project Foundation & Core Security Engine):
 - **Temporary In-Memory Storage**: Stored memories reside in segregated in-memory dictionaries. They are transient and will be cleared when the server restarts. Persistent database backends (SQL/Vector) are planned for later milestones.
 - **Rule-Based Detection**: Threat detection currently uses regular expressions and pattern combinations. While effective for common attack vectors, rule-based matching can produce false positives and false negatives against novel or obfuscated prompt injections.
-- **Not Production-Ready**: This release does not include user authentication, API key rate-limiting, encrypted storage at rest, or multi-tenant database persistence.
+- **Not Production-Ready**: Human console login and per-agent ingestion keys with in-process rate limiting now exist, but there is no encrypted storage at rest, no distributed rate limiting, and no multi-tenant isolation beyond per-agent `user_id` scopes.
 - **No AI/LLM Judge**: An LLM-based secondary classifier or semantic embedding scanner is not yet included in Milestone 1.
 
 ---

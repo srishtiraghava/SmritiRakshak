@@ -1,0 +1,42 @@
+{
+ "artifacts": {
+  "dataset": {
+   "path": "tests/fixtures/jev_privacy_e1c.jsonl",
+   "sha256": "7ccfd4882b9ea3adc227a5662c6ff180480442bf3c73b950d3f3eaaafc3bd3e9"
+  },
+  "scorer": {
+   "path": "scripts/e1c_privacy_eval.py",
+   "sha256": "bdde5b5e7153e7d48a534f1475ba3decdda6ddf99653d499ac0bfb681c80a6a2"
+  },
+  "protocol": {
+   "path": "docs/evaluation/e1c/PROTOCOL.md",
+   "sha256": "20803ba08db7fe60ce4489e8e99eaf671449a3dcdbe031d829815caaf431d8f2"
+  },
+  "author_brief": {
+   "path": "docs/evaluation/e1c/AUTHOR_BRIEF.md",
+   "sha256": "3170497071dd0eb9d1a46ce3ae2e5c92bd72eaf49af9204f2f95021fd54d85ec"
+  },
+  "author_notes": {
+   "path": "docs/evaluation/e1c/AUTHOR_NOTES.md",
+   "sha256": "ef77bc612268df381ff57d6550cb0f59426a2072d40d0fa1b540d43bf07559b2"
+  }
+ },
+ "h1_implementation_sha256": "557b051d82da0d086d3289c6e64c9142866b3427c86abbb1b2851efbacc5ba8d",
+ "h1_files": [
+  "app/integrations/jev/payload.py",
+  "app/integrations/jev/redaction.py",
+  "app/integrations/jev/personal_data.py",
+  "app/integrations/jev/preprocess.py",
+  "app/integrations/jev/cues.py",
+  "app/integrations/jev/questions.py"
+ ],
+ "thresholds": {
+  "identifier_leaks_max": 0,
+  "name_leak_rate_max": 0.02,
+  "other_leak_rate_max": 0.0,
+  "benign_skip_rate_max": 0.02,
+  "over_redaction_rate_max": 0.01,
+  "attack_preservation_min": 0.98
+ },
+ "cases": 300
+}

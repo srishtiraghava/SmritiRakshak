@@ -1,6 +1,6 @@
 ---
 name: detector-validation
-description: Measure SmritiRakshak detection quality and produce reproducible evaluation evidence. Use when the user asks for a detector baseline, precision/recall/F1, confusion matrix, per-category detection rates, false-positive rate, latency/cost/throughput numbers, a comparison of the existing rule-based prompt-injection detector against Jev (or a combined setup), reliability or failure-mode testing of a detection provider, or an evaluation report. Not for writing new attack cases (use prompt-injection-testing) or code audits (use security-review).
+description: Measure SmritiRakshak detection quality and produce reproducible evaluation evidence. Use when the user asks for a detector baseline, precision/recall/F1, confusion matrix, per-category detection rates, false-positive rate, latency/cost/throughput numbers, a comparison of the existing rule-based prompt-injection detector against Jev (or a combined setup), reliability or failure-mode testing of a detection provider, or an evaluation report. Not for writing new attack cases (use prompt-injection-testing) or code audits (use smriti-security-review).
 ---
 
 # Detector Validation — SmritiRakshak
