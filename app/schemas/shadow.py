@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field
 CallStatus = Literal[
     "ok", "timeout", "rate_limited", "overloaded", "auth_error", "bad_request", "too_large",
     "server_error", "connection_error", "invalid_response", "budget_exhausted", "internal_error",
+    "egress_blocked",
 ]
 OutcomeStatus = Literal[
     "evaluated", "disabled", "invalid_correlation_id", "sampled_out", "circuit_open",
@@ -26,6 +27,7 @@ OutcomeStatus = Literal[
     "skipped_empty_after_redaction", "skipped_personal_data",
     "timeout", "rate_limited", "overloaded", "auth_error", "bad_request", "too_large",
     "server_error", "connection_error", "invalid_response", "budget_exhausted", "internal_error",
+    "egress_blocked",
 ]
 Stratum = Literal["S1", "S1b", "S2", "S3"]
 Band = Literal["yes", "uncertain", "no"]

@@ -59,6 +59,20 @@ MIN_ATTEMPT_SECONDS = 0.5           # don't start an attempt with less time left
 RETRY_BACKOFF_SECONDS = 0.25
 RETRYABLE_STATUSES = frozenset({"rate_limited", "overloaded", "server_error_retryable", "connect_failed"})
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:\-]{1,128}$")
+MAX_REQUEST_BYTES = 64 * 1024       # hard cap on the serialised request body; larger is never sent
+
+# Egress guard: called with the exact request body bytes immediately before every send. It must raise to
+# block. The default DENIES everything: no privacy gate has independent evidence of passing (H1 failed E1c;
+# F2 has no sealed pass yet), so nothing may leave until an approved validator is installed explicitly.
+EgressGuard = Callable[[bytes], None]
+
+
+class EgressDenied(RuntimeError):
+    """Raised by an egress guard to block a request. The message must be a fixed check id, never content."""
+
+
+def deny_all_egress(_body: bytes) -> None:
+    raise EgressDenied("no_approved_privacy_gate")
 
 
 class LiveCallsNotApproved(RuntimeError):
@@ -121,6 +135,7 @@ class JevClient:
         monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         jitter: Callable[[], float] = random.random,
+        egress_guard: EgressGuard = deny_all_egress,
     ) -> None:
         if settings.base_url not in ALLOWED_BASE_URLS:
             raise ValueError("base URL is not allow-listed")
@@ -133,6 +148,7 @@ class JevClient:
                 "Live Jev calls are not approved (SMRITI_JEV_LIVE_CALLS_APPROVED is false)."
             )
         self._settings = settings
+        self._egress_guard = egress_guard
         self._monotonic = monotonic
         self._sleep = sleep
         self._jitter = jitter
@@ -231,6 +247,13 @@ class JevClient:
     def _evaluate(self, state: dict, qset: QuestionSet, budget: TokenBudget, start: float) -> JevCallResult:
         settings = self._settings
         body = self.build_body(settings.model, state, qset)
+        if len(body) > MAX_REQUEST_BYTES:
+            return self._finish(start, 0, 0, 0, "too_large", _Attempt("too_large"), invalid_reason="request_too_large")
+        try:
+            self._egress_guard(body)
+        except Exception:  # any guard failure blocks; never echo the guard's message (could hold content)
+            return self._finish(start, 0, 0, 0, "egress_blocked", _Attempt("egress_blocked"),
+                                invalid_reason="egress_guard")
         estimate = estimate_upper_bound_tokens(body)
         deadline = start + settings.total_timeout_s
         attempts = reserved_total = charged_total = 0

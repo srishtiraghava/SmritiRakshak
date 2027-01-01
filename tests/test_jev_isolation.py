@@ -19,7 +19,8 @@ from app.schemas.memory import Decision, DetectorFinding, Severity
 from app.security.detector import scan_content
 from app.security.policy_engine import evaluate_risk_assessment
 from app.security.risk_scorer import calculate_risk
-from tests.jev_helpers import FAKE_KEY, FakeClock, Recorder, budget, json_response, ok_body, qset, settings
+from tests.jev_helpers import (FAKE_KEY, FakeClock, Recorder, allow_all_for_tests, budget, json_response, ok_body,
+                               qset, settings)
 
 ROOT = Path(__file__).resolve().parent.parent
 FROZEN_SHA = "36d1c6d2ea91f8433fadcc0da3e683eaa8cf739ea1bf80de71858cdb8b79736a"
@@ -29,7 +30,6 @@ AUTHORITATIVE_MODULES = [
     "app/security/detector.py",
     "app/security/risk_scorer.py",
     "app/security/policy_engine.py",
-    "app/api/routes/memory.py",
     "app/api/routes/auth.py",
     "app/main.py",
     "app/db/repository.py",
@@ -62,6 +62,17 @@ def test_authoritative_code_never_imports_jev(module):
     assert not any(n.startswith("app.integrations") or n.startswith("app.schemas.shadow") for n in imports)
 
 
+def test_ingestion_route_imports_only_the_shadow_runner():
+    """E3: the route may dispatch to the post-decision runner and nothing else from the Jev package."""
+    imports = _imports(ROOT / "app/api/routes/memory.py")
+    jev = {n for n in imports if n.startswith("app.integrations") or n.startswith("app.schemas.shadow")}
+    assert jev == {"app.integrations.jev.runner"}
+    src = (ROOT / "app/api/routes/memory.py").read_text(encoding="utf-8")
+    # dispatch happens after process_memory returned and the status code is set
+    assert src.index("memory_service.process_memory(") < src.index("response.status_code = (") \
+        < src.index("get_shadow_runner()")
+
+
 def test_jev_package_does_not_import_policy_or_persistence():
     for path in (ROOT / "app/integrations").rglob("*.py"):
         for name in _imports(path):
@@ -79,7 +90,8 @@ def _evaluator(responses, s=None, b=None):
     s = s or settings()
     rec = Recorder(responses)
     clock = FakeClock()
-    client = JevClient(s, transport=httpx.MockTransport(rec), monotonic=clock, sleep=clock.sleep, jitter=lambda: 0.0)
+    client = JevClient(s, transport=httpx.MockTransport(rec), monotonic=clock, sleep=clock.sleep, jitter=lambda: 0.0,
+                       egress_guard=allow_all_for_tests)
     return ShadowEvaluator(s, client, CircuitBreaker(), b or budget()), rec
 
 

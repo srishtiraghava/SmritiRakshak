@@ -317,7 +317,8 @@ def _run(rows: list[dict]) -> dict:
         qset = QUESTION_SETS[v]
         assert qset.sha256 == REGISTERED_SHA256[v]
         oracle = OracleTransport(qset, s.model)
-        client = JevClient(s, transport=httpx.MockTransport(oracle), monotonic=lambda: 0.0,
+        # offline oracle transport only; the allow-all guard exists so this H1 replay can still measure H1
+        client = JevClient(s, transport=httpx.MockTransport(oracle), egress_guard=lambda _b: None, monotonic=lambda: 0.0,
                            sleep=lambda _s: None, jitter=lambda: 0.0)
         budget = TokenBudget(s.daily_token_cap, s.monthly_token_cap)
         ev = ShadowEvaluator(s, client, CircuitBreaker(), budget)

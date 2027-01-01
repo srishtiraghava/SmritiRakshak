@@ -44,6 +44,7 @@ from app.core.agent_auth import AgentPrincipal
 from app.core.config import APP_NAME, APP_VERSION
 from app.db.repository import MemoryRepository
 from app.db.session import engine, get_db
+from app.integrations.jev.runner import get_runner as get_shadow_runner
 from app.schemas.memory import (
     AgentIngestionResponse,
     AuditEventItemResponse,
@@ -193,6 +194,16 @@ def inspect_and_store_memory(
     response.status_code = (
         status.HTTP_201_CREATED if result.decision == Decision.ALLOW else status.HTTP_200_OK
     )
+    # Jev shadow: after the authoritative decision is final and persisted; read-only copy, non-blocking,
+    # disabled by default, can never change `result` or raise into this request.
+    try:
+        shadow = get_shadow_runner()
+        if shadow.active:
+            shadow.submit(content=memory_input.content, source=memory_input.source.value,
+                          decision=result.decision, findings=list(result.findings),
+                          correlation_id=correlation_id)
+    except Exception:
+        logger.error("Jev shadow dispatch failed (correlation_id=%s).", correlation_id)
     # Never log memory content.
     logger.info(
         "Ingestion by agent=%s key=%s decision=%s memory_id=%s correlation_id=%s",
